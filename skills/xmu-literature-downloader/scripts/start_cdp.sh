@@ -37,12 +37,14 @@ echo "Edge CDP: http://127.0.0.1:$CDP_PORT"
 echo "Proxy:    http://127.0.0.1:$PROXY_PORT"
 echo ""
 
-# 坑：若代理已在跑，再起一个会 EADDRINUSE 直接崩。
-# 先探活，活着就复用，别重复启动。
-if curl -s --noproxy '*' -m 3 "http://127.0.0.1:$PROXY_PORT/health" 2>/dev/null | grep -q '"ok"'; then
-    echo "检测到已有代理在运行且健康 —— 直接复用，不再重复启动。"
-    echo "（如需重启代理，先 kill 掉旧进程）"
-    exit 0
+# 复用已启动且支持请求拦截的代理。旧代理需要在原终端退出后重新启动。
+if PROXY_HEALTH=$(curl -fsS --noproxy '*' -m 3 "http://127.0.0.1:$PROXY_PORT/health" 2>/dev/null); then
+    if [[ "$PROXY_HEALTH" == *'"ok":true'* && "$PROXY_HEALTH" == *'"scienceDirectGuard":"request-stage"'* ]]; then
+        echo "检测到支持 ScienceDirect 请求拦截的代理，直接复用。"
+        exit 0
+    fi
+    echo "端口 $PROXY_PORT 上的代理缺少 ScienceDirect 请求拦截。请停止旧代理，再重新运行此脚本。" >&2
+    exit 1
 fi
 
 echo "使用完毕后 Ctrl+C 退出"

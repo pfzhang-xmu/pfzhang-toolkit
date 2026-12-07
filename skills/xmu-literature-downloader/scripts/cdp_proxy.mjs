@@ -1,13 +1,21 @@
 #!/usr/bin/env node
 /**
- * CDP Proxy v2 — 连接池复用
- * 每个 tab 维护一个持久 WebSocket 连接，避免反复握手。
+ * CDP Proxy — 连接池复用与 ScienceDirect 请求拦截
+ * 自动化标签页先安装网络拦截，再进行导航或运行下载脚本。
  */
 
 import http from "node:http";
+import { realpathSync } from "node:fs";
 import { WebSocket } from "ws";
 
 const PORT = parseInt(process.env.CDP_PROXY_PORT || "3456", 10);
+const SD_MARKERS = ["sciencedirect.com", "sciencedirectassets.com"];
+const SD_GUARD = "request-stage";
+
+function isScienceDirectUrl(url) {
+  const normalized = String(url || "").toLowerCase();
+  return SD_MARKERS.some(domain => normalized.includes(domain));
+}
 
 // ---- 浏览器端口自动探测 ----
 // 坑：start_cdp.sh 把 Edge 起在 9223，但本文件原本默认连 9222，
@@ -39,7 +47,8 @@ async function detectBrowserPort() {
 }
 
 // ---- 连接池 ----
-const pool = new Map();  // targetId → { ws, pending, ref }
+const pool = new Map();  // targetId → 活动的 CDP 连接
+const connecting = new Map();
 let seq = 0;
 
 async function fetchJson(url, opts = {}) {
@@ -52,119 +61,215 @@ async function fetchJson(url, opts = {}) {
   return JSON.parse(text);
 }
 
-async function acquireWS(targetId) {
-  // 检查缓存
-  const cached = pool.get(targetId);
-  if (cached && cached.ws.readyState === WebSocket.OPEN) {
-    cached.ref = Date.now();
-    return cached;
-  }
-
-  // 获取最新 WebSocket URL
+async function connectWS(targetId) {
   const targets = await fetchJson(`${BROWSER()}/json`);
   const info = targets.find((t) => t.id === targetId);
   if (!info?.webSocketDebuggerUrl) {
     throw new Error(`Target ${targetId} unreachable`);
   }
 
-  // 建立新连接
-  let conn;
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(info.webSocketDebuggerUrl);
-    const pending = new Map();
+    const conn = { targetId, ws, pending: new Map(), ref: Date.now() };
     const timer = setTimeout(() => { ws.close(); reject(new Error("WS connect timeout")); }, 10000);
 
     ws.on("open", () => {
       clearTimeout(timer);
-      conn = { ws, pending, ref: Date.now() };
       pool.set(targetId, conn);
       resolve(conn);
     });
 
     ws.on("message", (data) => {
-      try {
-        const msg = JSON.parse(data.toString());
-        if (msg.id && conn?.pending.has(msg.id)) {
-          const entry = conn.pending.get(msg.id);
-          clearTimeout(entry.timer);
-          conn.pending.delete(msg.id);
-          if (msg.error) entry.reject(new Error(msg.error.message));
-          else entry.resolve(msg.result || {});
-        }
-      } catch (_) {}
+      const msg = JSON.parse(data.toString());
+      const entry = conn.pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        conn.pending.delete(msg.id);
+        if (msg.error) entry.reject(new Error(`${entry.method}: ${msg.error.message}`));
+        else entry.resolve(msg.result || {});
+      } else if (msg.method) {
+        handleGuardEvent(conn, msg).catch(err => {
+          if (conn.ws.readyState !== WebSocket.OPEN) return;
+          conn.guardError = err;
+          // 拦截指令失败时关闭自动化标签页，避免继续加载。
+          closeTarget(targetId).catch(() => {});
+        });
+      }
     });
 
-    ws.on("error", (e) => { clearTimeout(timer); pool.delete(targetId); reject(e); });
-    ws.on("close", () => { pool.delete(targetId); });
-
-    let conn;
+    ws.on("error", (err) => { clearTimeout(timer); reject(err); });
+    ws.on("close", () => {
+      clearTimeout(timer);
+      const error = conn.guardError || new Error(`CDP connection closed: ${targetId}`);
+      reject(error);
+      for (const entry of conn.pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(error);
+      }
+      conn.pending.clear();
+      if (pool.get(targetId) === conn) pool.delete(targetId);
+      if (conn.guard && !conn.closing) closeTarget(targetId).catch(() => {});
+    });
   });
 }
 
-function send(targetId, method, params = {}, timeoutMs = 30000) {
-  return acquireWS(targetId).then((conn) => {
-    return new Promise((resolve, reject) => {
-      const id = ++seq;
-      const timer = setTimeout(() => {
-        conn.pending.delete(id);
-        reject(new Error(`CDP ${method} timeout`));
-      }, timeoutMs);
-      conn.pending.set(id, { resolve, reject, timer });
-      conn.ws.send(JSON.stringify({ id, method, params }));
-    });
+async function acquireWS(targetId) {
+  const cached = pool.get(targetId);
+  if (cached?.ws.readyState === WebSocket.OPEN) {
+    cached.ref = Date.now();
+    return cached;
+  }
+  if (!connecting.has(targetId)) {
+    connecting.set(targetId, connectWS(targetId).finally(() => connecting.delete(targetId)));
+  }
+  return connecting.get(targetId);
+}
+
+function sendCommand(conn, method, params = {}, timeoutMs = 30000, sessionId) {
+  if (conn.guardError) return Promise.reject(conn.guardError);
+  if (conn.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error("CDP connection closed"));
+  return new Promise((resolve, reject) => {
+    const id = ++seq;
+    const timer = setTimeout(() => {
+      conn.pending.delete(id);
+      reject(new Error(`CDP ${method} timeout`));
+    }, timeoutMs);
+    conn.pending.set(id, { method, resolve, reject, timer });
+    conn.ws.send(JSON.stringify({ id, method, params, sessionId }));
   });
 }
 
-// 定期清理空闲超过 2 分钟的连接
+async function send(targetId, method, params = {}, timeoutMs = 30000) {
+  return sendCommand(await acquireWS(targetId), method, params, timeoutMs);
+}
+
+// 请求阶段的 Fetch 拦截涵盖导航及其重定向。只匹配需要阻止的 URL。
+const blockedPatterns = SD_MARKERS.map(domain => ({ urlPattern: `*${domain}*`, requestStage: "Request" }));
+const guardedTargets = ["page", "iframe", "worker", "shared_worker"];
+
+async function installGuard(conn, sessionId, targetType) {
+  if (targetType === "page" || targetType === "iframe") {
+    await sendCommand(conn, "Fetch.enable", { patterns: blockedPatterns }, 5000, sessionId);
+    await sendCommand(conn, "Network.setBypassServiceWorker", { bypass: true }, 5000, sessionId);
+  } else {
+    // Worker 会话没有 Fetch 域。页面拦截网络重定向，worker 另拦直接发起的请求。
+    await sendCommand(conn, "Network.enable", {}, 5000, sessionId);
+    await sendCommand(conn, "Network.setBlockedURLs", { urls: blockedPatterns.map(p => p.urlPattern) }, 5000, sessionId);
+  }
+  await sendCommand(conn, "Target.setAutoAttach", {
+    autoAttach: true,
+    waitForDebuggerOnStart: true,
+    flatten: true,
+    filter: [...guardedTargets.map(type => ({ type })), { exclude: true }],
+  }, 5000, sessionId);
+}
+
+async function handleGuardEvent(conn, msg) {
+  if (msg.method === "Fetch.requestPaused") {
+    const { frameId, request, requestId, resourceType } = msg.params;
+    if (resourceType === "Document" && !msg.sessionId && frameId === conn.mainFrameId) {
+      conn.blockedNavigation = request.url;
+    } else if (resourceType === "Fetch" || resourceType === "XHR") {
+      conn.blockedFetch = { url: request.url };
+    }
+    await sendCommand(conn, "Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, 5000, msg.sessionId);
+  } else if (msg.method === "Target.attachedToTarget") {
+    const { sessionId, targetInfo, waitingForDebugger } = msg.params;
+    await installGuard(conn, sessionId, targetInfo.type);
+    if (waitingForDebugger) {
+      await sendCommand(conn, "Runtime.runIfWaitingForDebugger", {}, 5000, sessionId);
+    }
+  }
+}
+
+async function protectTarget(targetId) {
+  const conn = await acquireWS(targetId);
+  conn.guard ??= (async () => {
+    const tree = await sendCommand(conn, "Page.getFrameTree", {}, 5000);
+    conn.mainFrameId = tree.frameTree.frame.id;
+    await installGuard(conn, undefined, "page");
+  })();
+  await conn.guard;
+  if (conn.guardError) throw conn.guardError;
+  return conn;
+}
+
+// 只回收读现有标签页的空闲连接。自动化标签页的拦截随标签页关闭。
 setInterval(() => {
   const now = Date.now();
-  for (const [id, c] of pool) {
-    if (now - c.ref > 120000) { try { c.ws.close(); } catch (_) {} pool.delete(id); }
+  for (const conn of pool.values()) {
+    if (!conn.guard && now - conn.ref > 120000) conn.ws.close();
   }
-}, 30000);
+}, 30000).unref();
 
 // ---- HTTP 端点 ----
 
 async function handleNew(url) {
-  const target = await fetchJson(
-    `${BROWSER()}/json/new?${new URLSearchParams({ url: url || "about:blank" })}`,
-    { method: "PUT" }
-  );
-  return { targetId: target.id, ...target };
+  if (isScienceDirectUrl(url)) return { blockedNavigation: url };
+  const target = await fetchJson(`${BROWSER()}/json/new?about:blank`, { method: "PUT" });
+  try {
+    await protectTarget(target.id);
+    if (url && url !== "about:blank") {
+      const result = await handleNavigate(target.id, url);
+      if (result.blockedNavigation) {
+        await handleClose(target.id);
+        return result;
+      }
+    }
+    return { targetId: target.id, ...target };
+  } catch (err) {
+    await handleClose(target.id).catch(() => {});
+    throw err;
+  }
 }
 
 async function handleNavigate(targetId, url) {
-  return send(targetId, "Page.navigate", { url }, 30000);
+  if (isScienceDirectUrl(url)) return { blockedNavigation: url };
+  const conn = await protectTarget(targetId);
+  conn.blockedNavigation = undefined;
+  const result = await sendCommand(conn, "Page.navigate", { url });
+  return { ...result, blockedNavigation: conn.blockedNavigation };
 }
 
-async function handleEval(targetId, expression) {
-  const result = await send(targetId, "Runtime.evaluate", {
+async function handleEval(targetId, expression, guarded) {
+  const conn = await (guarded ? protectTarget(targetId) : acquireWS(targetId));
+  if (conn.blockedNavigation) return { blockedNavigation: conn.blockedNavigation };
+  const previousBlockedFetch = conn.blockedFetch;
+  const result = await sendCommand(conn, "Runtime.evaluate", {
     expression,
     returnByValue: true,
     awaitPromise: true,
   }, 120000);
-  return result.result || {};
+  const blockedFetch = conn.blockedFetch !== previousBlockedFetch ? conn.blockedFetch.url : undefined;
+  return { ...result.result, blockedNavigation: conn.blockedNavigation, blockedFetch };
 }
 
 async function handleInfo(targetId) {
-  try {
-    const result = await send(targetId, "Runtime.evaluate", {
-      expression: `(function(){return{title:document.title,url:location.href,ready:document.readyState}})()`,
-      returnByValue: true,
-      awaitPromise: false,
-    }, 10000);
-    const val = result.result?.value;
-    if (val) return { targetId, ...val };
-  } catch (_) {}
+  const evaluation = await handleEval(targetId,
+    "({title:document.title,url:location.href,ready:document.readyState})", false).catch(() => ({}));
+  if (evaluation.blockedNavigation) return { targetId, blockedNavigation: evaluation.blockedNavigation };
+  if (evaluation.value) return { targetId, ...evaluation.value };
   const targets = await fetchJson(`${BROWSER()}/json`);
   const info = targets.find((t) => t.id === targetId);
   return { targetId, title: info?.title || "", url: info?.url || "", ready: "unknown" };
 }
 
+async function handleFront(targetId) {
+  try { await send(targetId, "Page.bringToFront", {}, 10000); } catch (_) {}
+  return { front: true };
+}
+
+async function closeTarget(targetId) {
+  const result = await fetch(`${BROWSER()}/json/close/${encodeURIComponent(targetId)}`, {
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!result.ok && result.status !== 404) throw new Error(`Cannot close CDP tab: HTTP ${result.status}`);
+}
+
 async function handleClose(targetId) {
-  try { await send(targetId, "Page.close", {}, 10000); } catch (_) {}
-  try { await fetchJson(`${BROWSER()}/json/close/${targetId}`); } catch (_) {}
-  pool.delete(targetId);
+  const conn = pool.get(targetId);
+  if (conn) conn.closing = true;
+  await closeTarget(targetId);
   return { closed: true };
 }
 
@@ -184,15 +289,17 @@ const server = http.createServer(async (req, res) => {
   };
 
   try {
-    if (p === "/health")               json(200, { ok: true, conns: pool.size });
+    if (p === "/health")               json(200, { ok: true, scienceDirectGuard: SD_GUARD, conns: pool.size });
     else if (p === "/targets")         json(200, await fetchJson(`${BROWSER()}/json`));
-    else if (p === "/new")             json(200, await handleNew(q.url));
-    else if (p === "/navigate")        json(200, await handleNavigate(q.target, q.url));
+    // 新客户端可用独立的导航路径，误连旧代理时会收到 404。
+    else if (p === "/new" || p === "/guarded/new")           json(200, await handleNew(q.url));
+    else if (p === "/navigate" || p === "/guarded/navigate") json(200, await handleNavigate(q.target, q.url));
     else if (p === "/info")            json(200, await handleInfo(q.target));
+    else if (p === "/front")           json(200, await handleFront(q.target));
     else if (p === "/close")           json(200, await handleClose(q.target));
     else if (p === "/eval" && req.method === "POST") {
       const body = await new Promise((r) => { let b = ""; req.on("data", (c) => b += c); req.on("end", () => r(b)); });
-      json(200, await handleEval(q.target, body));
+      json(200, await handleEval(q.target, body, q.guard === SD_GUARD));
     }
     else json(404, { error: "not found" });
   } catch (err) {
@@ -200,12 +307,17 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// 启动前先探测真实可用的 CDP 端口（探测不到也不阻塞启动，等价于旧行为）
-const detected = await detectBrowserPort();
-if (detected) {
-  console.log(`[cdp-proxy] 浏览器 CDP 端口自动探测命中: ${detected}`);
-} else {
-  console.log(`[cdp-proxy] 未能自动探测到 CDP 端口，回退到 ${BROWSER_PORT}（请确认 Edge 已带 --remote-debugging-port 启动）`);
-}
+// 允许本地测试直接调用 CDP 逻辑，无需启动 HTTP 代理。
+export { handleNew, handleNavigate, handleEval, handleInfo, handleClose };
 
-server.listen(PORT, () => console.log(`CDP proxy v2 on http://127.0.0.1:${PORT}  |  browser: ${BROWSER()}`));
+if (process.argv[1] && import.meta.filename === realpathSync(process.argv[1])) {
+  const detected = await detectBrowserPort();
+  if (detected) {
+    console.log(`[cdp-proxy] 浏览器 CDP 端口自动探测命中: ${detected}`);
+  } else {
+    console.log(`[cdp-proxy] 未能自动探测到 CDP 端口，回退到 ${BROWSER_PORT}（请确认 Edge 已带 --remote-debugging-port 启动）`);
+  }
+  server.listen(PORT, "127.0.0.1", () => {
+    console.log(`CDP proxy on http://127.0.0.1:${PORT}  |  browser: ${BROWSER()}  |  ScienceDirect guard: ${SD_GUARD}`);
+  });
+}

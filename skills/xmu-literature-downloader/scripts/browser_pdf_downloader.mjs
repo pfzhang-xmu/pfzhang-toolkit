@@ -64,11 +64,16 @@ async function proxyGet(proxy, endpoint, params = {}, timeoutMs = 60000) {
 async function proxyEval(proxy, target, js, timeoutMs = 60000) {
   const u = new URL("/eval", proxy);
   u.searchParams.set("target", target);
-  return httpJson(u.toString(), {
+  u.searchParams.set("guard", "request-stage");
+  const result = await httpJson(u.toString(), {
     method: "POST",
     body: js,
     timeoutMs,
   });
+  if (result.blockedNavigation || (result.blockedFetch && !result.value?.ok)) {
+    throw new Error("ScienceDirect 请求已拦截，请在浏览器中手动下载。");
+  }
+  return result;
 }
 
 async function sleep(ms) {
@@ -81,7 +86,7 @@ async function waitForComplete(proxy, target, maxMs = 45000) {
   while (Date.now() - started < maxMs) {
     try {
       last = await proxyGet(proxy, "/info", { target }, 10000);
-      if (last.ready === "complete") return last;
+      if (last.blockedNavigation || last.ready === "complete") return last;
     } catch (_) {}
     await sleep(1000);
   }
@@ -96,17 +101,23 @@ async function main() {
   }
   if (!args.out) throw new Error("--out is required");
   if (!args.url && !args.target) throw new Error("Provide --url or --target");
+  const health = await proxyGet(args.proxy, "/health", {}, 5000);
+  if (health.ok !== true || health.scienceDirectGuard !== "request-stage") {
+    throw new Error("请重启 CDP 代理以启用 ScienceDirect 请求拦截。");
+  }
 
   let target = args.target;
   let openedByScript = false;
 
   if (!target) {
-    const created = await proxyGet(args.proxy, "/new", { url: args.url }, 60000);
+    const created = await proxyGet(args.proxy, "/guarded/new", { url: args.url }, 60000);
+    if (created.blockedNavigation) throw new Error("ScienceDirect 请求已拦截，请在浏览器中手动下载。");
     target = created.targetId;
     openedByScript = true;
     await waitForComplete(args.proxy, target);
   } else if (args.url) {
-    await proxyGet(args.proxy, "/navigate", { target, url: args.url }, 60000);
+    const navigation = await proxyGet(args.proxy, "/guarded/navigate", { target, url: args.url }, 60000);
+    if (navigation.blockedNavigation) throw new Error("ScienceDirect 请求已拦截，请在浏览器中手动下载。");
     await waitForComplete(args.proxy, target);
   }
 

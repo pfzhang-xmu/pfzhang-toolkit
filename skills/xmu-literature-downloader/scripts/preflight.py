@@ -7,11 +7,16 @@
   2. Edge 远程调试端口（:9222 / :9223）哪个真正可用
   3. WebVPN 是否已登录（读页面文本 + cookie 双判据）
   4. 出版商是否真的授了权（拿一篇公开可用的文献做探针）
-  5. [选检] Elsevier / libproxy 智能网关通路是否可用
+  5. [选检] libproxy 智能网关会话是否已登录
+
+⚠️ v7（2026-12-07）：**不再探测 ScienceDirect**。
+   ScienceDirect 会监测自动化下载程序并可能向机构发出警告，因此自检也不碰它 ——
+   只检查 libproxy 首页的登录态（不发起任何 ScienceDirect 请求）。
 
 用法:
   python3 preflight.py                # 全量检查
   python3 preflight.py --probe        # 额外做一次真实取字节探针（需联网，更慢）
+  python3 preflight.py --check-libproxy   # 额外检查 libproxy 网关登录态（选检）
 退出码: 0 = 全部就绪；1 = 有阻塞项（按提示处理）
 """
 
@@ -32,7 +37,8 @@ os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
 
 import requests  # noqa: E402
 
-PROXY = "http://127.0.0.1:3456"
+PROXY = os.environ.get("XMU_CDP_PROXY", "http://127.0.0.1:3456")
+SD_GUARD = "request-stage"
 CANDIDATE_PORTS = [9222, 9223]
 
 # 探针用一篇公开可下载的 ACS 文章（只取首块，不落盘）
@@ -75,10 +81,12 @@ def check_proxy() -> bool:
     head("[1/5] CDP 代理 (:3456)")
     try:
         r = _session().get(f"{PROXY}/health", timeout=4)
-        if r.status_code == 200:
-            ok(f"代理存活  {r.text.strip()}")
+        r.raise_for_status()
+        health = r.json()
+        if health.get("ok") is True and health.get("scienceDirectGuard") == SD_GUARD:
+            ok("代理运行中，ScienceDirect 请求拦截可用")
             return True
-        bad(f"代理返回 HTTP {r.status_code}")
+        bad("当前 CDP 代理不支持 ScienceDirect 请求拦截，请重启代理")
     except Exception as e:
         bad(f"连不上代理: {type(e).__name__}: {str(e)[:80]}")
     print(f"    {DIM}启动: node ~/.claude/skills/xmu-literature-downloader/scripts/cdp_proxy.mjs{RESET}")
@@ -164,8 +172,9 @@ def check_entitlement(do_probe: bool) -> bool:
         return True
 
     try:
-        r = _session().get(f"{PROXY}/new", params={"url": "about:blank"}, timeout=20)
-        tid = r.json().get("targetId") or r.json().get("id")
+        r = _session().get(f"{PROXY}/guarded/new", params={"url": "about:blank"}, timeout=30)
+        r.raise_for_status()
+        tid = r.json()["targetId"]
     except Exception as e:
         bad(f"无法新建标签页: {type(e).__name__}")
         return False
@@ -190,17 +199,13 @@ def check_entitlement(do_probe: bool) -> bool:
         return False
 
     try:
-        _session().get(f"{PROXY}/navigate",
-                       params={"target": tid, "url": f"https://pubs.acs.org/doi/10.1021/jacs.3c05556"},
-                       timeout=40)
+        _bd.proxy_navigate(tid, PROBE_URL)
 
         # 出版商落地页是 SPA / 有 Cloudflare 挑战，链接可能延迟渲染 → 轮询重试
         last = {}
         for attempt in range(1, 5):
             time.sleep(5 if attempt == 1 else 4)
-            r = _session().post(f"{PROXY}/eval", params={"target": tid}, data=PROBE_JS, timeout=90)
-            val = r.json().get("value", "")
-            res = json.loads(val) if isinstance(val, str) else val
+            res = _bd.proxy_eval(tid, PROBE_JS, timeout=90)
             if isinstance(res, dict) and res.get("ok"):
                 ok(f"授权正常  (探针 {res.get('status')} {res.get('ct')})")
                 return True
@@ -226,60 +231,61 @@ def check_entitlement(do_probe: bool) -> bool:
             pass
 
 
-# ------------------------------------------------- 5. Elsevier / libproxy 通路
-def check_elsevier_route() -> bool:
-    """检查 Elsevier 通路：libproxy 智能网关是否已登录 + 能否拿到 PDF 字节。
+# ------------------------------------------------- 5. libproxy 网关会话
+def check_libproxy_session() -> bool:
+    """检查 libproxy 智能网关是否已登录厦大统一身份认证。
 
-    坑：Elsevier 直连必撞 Cloudflare Turnstile，必须走 libproxy 入口。
-    这两项若不通，Elsevier 类的下载会全部失败，而其他出版社不受影响 ——
-    所以单独列一项，避免用户以为「自检全绿就什么都能下」。
+    ⚠️ v7：这里**只打开 libproxy 首页看登录态**，不再用它去取 ScienceDirect 的 PDF ——
+    ScienceDirect 会监测自动化下载并可能向机构发出警告，自检同样不碰。
+
+    libproxy 会话是浏览器级共享状态，并发访问会把它打断并甩到统一认证登录页；
+    会话失效时部分出版社（非直连路线）会集体失败，所以单独列一项。
     """
-    head("[5/5] Elsevier / libproxy 通路（选检）")
-    import urllib.parse
-
-    PII = "S0926337324011597"
-    PDF = f"https://www.sciencedirect.com/science/article/pii/{PII}/pdfft"
-    entry = "https://libproxy.xmu.edu.cn/go?url=" + urllib.parse.quote(PDF, safe="")
+    head("[5/5] libproxy 智能网关会话（选检）")
 
     try:
-        r = _session().get(f"{PROXY}/new", params={"url": "about:blank"}, timeout=20)
-        tid = r.json().get("targetId") or r.json().get("id")
+        r = _session().get(f"{PROXY}/guarded/new", params={"url": "about:blank"}, timeout=30)
+        r.raise_for_status()
+        tid = r.json()["targetId"]
     except Exception as e:
         bad(f"无法新建标签页: {type(e).__name__}")
         return False
 
     try:
-        _session().get(f"{PROXY}/navigate", params={"target": tid, "url": entry}, timeout=60)
-        time.sleep(12)
+        r = _session().get(f"{PROXY}/guarded/navigate",
+                           params={"target": tid, "url": "https://libproxy.xmu.edu.cn/"},
+                           timeout=60)
+        r.raise_for_status()
+        if r.json().get("blockedNavigation"):
+            bad("网关重定向到 ScienceDirect，已拦截")
+            return False
+        time.sleep(8)
 
-        js = """(async () => {
-            const ct = document.contentType || '';
-            const txt = (document.body.innerText||'').replace(/\\s+/g,' ').slice(0,200);
-            if (ct.toLowerCase().indexOf('application/pdf') !== 0)
-                return JSON.stringify({ok:false, why:'not-pdf-page', ct:ct, text:txt,
-                                       url:location.href});
-            try {
-                const r = await fetch(location.href, {credentials:'include'});
-                const ab = await r.arrayBuffer();
-                const head = String.fromCharCode(...new Uint8Array(ab.slice(0,5)));
-                return JSON.stringify({ok: head==='%PDF-', head:head, len:ab.byteLength,
-                                       ct:r.headers.get('content-type'), url:location.href});
-            } catch(e) { return JSON.stringify({ok:false, why:'fetch-failed', err:String(e).slice(0,80)}); }
-        })()"""
-        r = _session().post(f"{PROXY}/eval", params={"target": tid}, data=js, timeout=150)
-        val = r.json().get("value", "")
+        js = """JSON.stringify({
+            url: location.href,
+            title: document.title,
+            text: (document.body.innerText||'').replace(/\\s+/g,' ').slice(0,300)
+        })"""
+        r = _session().post(f"{PROXY}/eval", params={"target": tid, "guard": SD_GUARD},
+                            data=js, timeout=60)
+        r.raise_for_status()
+        reply = r.json()
+        if reply.get("blockedNavigation"):
+            bad("网关重定向到 ScienceDirect，已拦截")
+            return False
+        val = reply.get("value", "")
         res = json.loads(val) if isinstance(val, str) else val
-        if res.get("ok"):
-            ok(f"Elsevier 通路正常  (经 libproxy，取到 {int(res.get('len',0))/1024/1024:.1f} MB PDF)")
-            return True
-        bad(f"Elsevier 通路未通: {res.get('why') or res.get('head')} | {str(res.get('text',''))[:80]}")
-        if "log in" in str(res.get("text", "")).lower() or "登录" in str(res.get("text", "")):
-            print(f"    {DIM}libproxy 需要登录 —— 请在 Edge 中打开 https://libproxy.xmu.edu.cn/ 完成厦大统一身份认证{RESET}")
-        else:
-            print(f"    {DIM}若报 robot/captcha，说明 libproxy 会话未生效或该文章未订阅{RESET}")
-        return False
+        url = str(res.get("url", ""))
+        text = str(res.get("text", ""))
+
+        if "登录" in text or "统一身份认证" in text or "ids.xmu.edu.cn" in url:
+            bad("libproxy 未登录（停在统一身份认证页）")
+            print(f"    {DIM}请在 Edge 中打开 https://libproxy.xmu.edu.cn/ 完成厦大统一身份认证{RESET}")
+            return False
+        ok(f"libproxy 会话正常  ({url[:60]})")
+        return True
     except Exception as e:
-        bad(f"Elsevier 探针异常: {type(e).__name__}: {str(e)[:80]}")
+        bad(f"libproxy 检查异常: {type(e).__name__}: {str(e)[:80]}")
         return False
     finally:
         try:
@@ -291,26 +297,29 @@ def check_elsevier_route() -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser(description="XMU 文献下载前置自检")
     ap.add_argument("--probe", action="store_true", help="额外做一次真实取字节探针（更慢但最可靠）")
-    ap.add_argument("--check-elsevier", action="store_true",
-                    help="额外检查 Elsevier/libproxy 通路（选检，不阻塞；下 Elsevier 时建议开）")
+    ap.add_argument("--check-libproxy", action="store_true",
+                    help="额外检查 libproxy 智能网关登录态（选检，不阻塞）")
     args = ap.parse_args()
 
     print("=" * 60)
     print("  XMU 文献下载 · 前置自检")
     print("=" * 60)
+    print(f"  {YELLOW}注意{RESET}：ScienceDirect 文献已改为**手动下载**（自动化会被监测并可能招致机构警告），")
+    print("       本自检与批量下载脚本都不会请求 sciencedirect.com。")
+
+    if not check_proxy():
+        return 1
 
     results = {
-        "proxy": check_proxy(),
         "browser": check_browser() is not None,
         "webvpn": check_webvpn(),
         "entitlement": check_entitlement(args.probe),
     }
 
-    # Elsevier 通路是「选检」：不通只影响 Elsevier 类下载，不该阻塞其他出版社
-    if args.check_elsevier or args.probe:
-        elsevier_ok = check_elsevier_route()
-        if not elsevier_ok:
-            print(f"    {DIM}↑ 选检项：不影响 ACS/Wiley/RSC 下载；仅当你要下 Elsevier 时才需处理{RESET}")
+    # libproxy 会话是「选检」：不通只影响走网关的出版社，不该阻塞其他出版社
+    if args.check_libproxy:
+        if not check_libproxy_session():
+            print(f"    {DIM}↑ 选检项：不影响直连出版社；仅当你要下需要网关的出版社时才需处理{RESET}")
 
     print("\n" + "=" * 60)
     blockers = [k for k, v in results.items() if not v]
