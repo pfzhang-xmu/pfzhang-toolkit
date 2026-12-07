@@ -1,4 +1,7 @@
 {
+  "name": "xmu-literature-downloader",
+  "version": "7.0.1",
+  "private": true,
   "dependencies": {
     "ws": "^8.21.0"
   }

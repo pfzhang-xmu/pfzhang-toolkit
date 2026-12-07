@@ -10,6 +10,32 @@ v2 改进（2026-10-21）：
   5. argparse 化 CLI，支持 --out/--tsv/--limit/--workers/--no-skip
   6. 已存在但校验不通过的文件会被重新下载，而不是被静默跳过
 
+v5 改进（2026-11-14）：
+  7. 限流 / 机器人验证熔断：一旦识别到出版商限流或 Cloudflare 机器人验证，
+     立即停止整批，不再换路线/重试，正常输出报告后退出。
+  8. 熔断退出码为 3；普通下载失败仍为 2。
+
+v6 改进（2026-11-14）：
+  9. 熔断只针对 ScienceDirect（DOI 10.1016/ 或 sciencedirect.com 链接）。
+     其他出版社遇到机器人验证时，把标签页切到前台并等待用户手动点击
+     （XMU_MANUAL_VERIFY_TIMEOUT，默认 180s），验证通过后继续取 PDF。
+ 10. 非 ScienceDirect 的验证超时或硬限流只跳过当前文献（状态 manual），
+     不熔断整批；有此类条目时退出码为 4。
+
+v7 改动（2026-12-07，机构合规要求）：
+ 11. **ScienceDirect 不再自动下载**。ScienceDirect 会监测自动化下载程序并向机构发出警告，
+     因此：接到批量任务时必须先向用户说明这一点，并把清单中属于 ScienceDirect
+     （sciencedirect.com / sciencedirectassets.com）的条目**单独拆出来**，
+     写成 TSV 交给用户手动下载。自动化标签页在请求发出前拦截这两个域名，
+     包括从 DOI 或 PDF 链接重定向过去的请求；命中文献转入手动清单。
+ 12. 其他出版社撞 Cloudflare / 人机验证且用户没点时：**允许继续换路线（可二次导航），
+     但单篇累计不超过 3 次加载/导航**（XMU_MAX_NAV_PER_ITEM，默认 3），
+     到顶立即停止，不再访问该篇。
+     「验证未通过」的条目写入 <out>/.xmu_manual_pending.json，重跑默认跳过，
+     只有显式加 --retry-manual 才重新尝试 —— 避免反复打扰出版社。
+ 13. **全局限速**：匀速节流（篇间隔 ≥ 3600/50 = 72 s）+ 滚动 1 小时窗口硬上限 50 篇
+     （--rate-per-hour / XMU_RATE_PER_HOUR，默认 50）。
+
 用法:
   python3 batch_download.py --limit 0 --workers 3
   python3 batch_download.py --tsv my.tsv --out ./pdfs
@@ -47,6 +73,23 @@ TIMEOUT_NAV = 60
 TIMEOUT_EVAL = 180
 CHUNK = 512 * 1024
 
+# 非 ScienceDirect 出版商遇到机器人验证时，把标签页切到前台并等待用户手动完成。
+# 超时后只跳过当前文献，不熔断整批；可用环境变量调整（秒）。
+MANUAL_VERIFY_TIMEOUT = int(os.environ.get("XMU_MANUAL_VERIFY_TIMEOUT", "180"))
+# 同一篇第二次、第三次撞验证页时的等待时间（用户已经没点，就别再干等 180s）
+MANUAL_VERIFY_RETRY_TIMEOUT = int(os.environ.get("XMU_MANUAL_VERIFY_RETRY_TIMEOUT", "60"))
+
+# 参数和环境变量可以降低这两个上限。
+MAX_NAV_PER_ITEM = 3
+MAX_RATE_PER_HOUR = 50
+SD_GUARD = "request-stage"
+
+# 「验证未通过 / 需人工处理」的条目持久化文件（放在输出目录）
+PENDING_STATE_NAME = ".xmu_manual_pending.json"
+
+# ScienceDirect 判定：只看 sciencedirect 域名（cell.com 等 Elsevier 旗下其他站点仍自动尝试）
+SD_HOST_MARKERS = ("sciencedirect.com", "sciencedirectassets.com")
+
 _print_lock = threading.Lock()
 
 # libproxy 智能网关的会话是**浏览器级共享状态**（cookie + CAS 单点登录）。
@@ -55,6 +98,130 @@ _print_lock = threading.Lock()
 # 实测：4 线程并发下 OUP/APS 失败，单线程重跑即通过。
 # 解决：libproxy 路线必须**全局串行**。
 _libproxy_lock = threading.Lock()
+
+# ---- ScienceDirect 分流（v7：不再自动下载）----
+# ScienceDirect 会监测自动化下载程序并向机构发出警告。因此凡是落到
+# sciencedirect.com / sciencedirectassets.com 的条目，一律**不发起任何请求**，
+# 而是拆出来交给用户手动下载。
+def is_sd_url(url: str) -> bool:
+    u = (url or "").lower()
+    return any(h in u for h in SD_HOST_MARKERS)
+
+
+def is_science_direct_row(row: dict) -> bool:
+    """清单级判定：这一行是否属于 ScienceDirect（需要转手动下载）。
+
+    判据（按用户要求，只认 sciencedirect 域名）：
+      1. url 列里含 sciencedirect.com / sciencedirectassets.com
+      2. url 为空（或只是 doi.org 跳转地址）且 DOI 为 10.1016/
+         —— Elsevier 期刊基本都落在 ScienceDirect 上
+    注意：cell.com 等 Elsevier 旗下其他站点不在此列，仍按普通出版社自动尝试；
+    若运行中 doi.org 解析出的落地页落在 ScienceDirect，会被 is_sd_url() 兜住。
+    """
+    url = (row.get("url") or "").strip().lower()
+    doi = (row.get("doi") or "").strip().lower()
+    if is_sd_url(url):
+        return True
+    # doi.org 只是跳转地址，不算真实落地页 —— 等同于没给 url
+    effective_url = "" if "doi.org/" in url else url
+    if not effective_url and doi.startswith("10.1016/"):
+        return True
+    return False
+
+
+def manual_entry_url(row: dict) -> str:
+    """给手动清单生成一个能直接点开的链接。"""
+    url = (row.get("url") or "").strip()
+    if url:
+        return url
+    doi = (row.get("doi") or "").strip()
+    return f"https://doi.org/{doi}" if doi else ""
+
+
+def checked_limit(value: int, maximum: int, option: str) -> int:
+    if not 1 <= value <= maximum:
+        raise ValueError(f"{option} 必须在 1–{maximum} 之间")
+    return value
+
+
+# ---- 单篇导航预算（v7）----
+class NavBudget:
+    """记录单篇的加载/导航次数，撞过验证页之后开始严格计数。
+
+    - 未撞过验证页：正常走路线链，不设限（保持既有成功率）。
+    - 撞过验证页且用户没点：从这次加载算起，该篇累计最多 MAX_NAV_PER_ITEM 次
+      加载/导航（含本次），到顶立即停止，不再访问该篇。
+    """
+
+    def __init__(self, limit: int) -> None:
+        self.limit = checked_limit(limit, MAX_NAV_PER_ITEM, "--max-nav / XMU_MAX_NAV_PER_ITEM")
+        self.verify_hits = 0
+        self.verify_navs = 0     # 撞验证页之后的加载/导航次数（含首次）
+
+    def take(self) -> bool:
+        """申请一次加载/导航。返回 False = 已到上限，调用方必须停止。"""
+        if self.exhausted:
+            return False
+        if self.verify_hits:
+            self.verify_navs += 1
+        return True
+
+    def note_verify(self) -> None:
+        """记一次「撞上验证页」。"""
+        if self.verify_hits == 0:
+            self.verify_navs = 1      # 本次加载算第 1 次
+        self.verify_hits += 1
+
+    @property
+    def exhausted(self) -> bool:
+        return self.verify_hits > 0 and self.verify_navs >= self.limit
+
+    def verify_timeout(self) -> int:
+        """第 1 次撞验证页等满 MANUAL_VERIFY_TIMEOUT，之后用较短的超时。"""
+        return MANUAL_VERIFY_TIMEOUT if self.verify_hits <= 1 else MANUAL_VERIFY_RETRY_TIMEOUT
+
+
+# ---- 全局限速（v7）----
+class RateLimiter:
+    """匀速节流 + 滚动窗口硬上限。
+
+    - 任意两次「发起下载」之间至少间隔 window/per_hour 秒（默认 72 s）
+    - 滚动 window（默认 3600 s）内最多 per_hour 次
+    等待发生在锁外，不阻塞其他线程的收尾工作。
+    """
+
+    def __init__(self, per_hour: int) -> None:
+        self.per_hour = checked_limit(per_hour, MAX_RATE_PER_HOUR, "--rate-per-hour / XMU_RATE_PER_HOUR")
+        self.window = 3600.0
+        self.min_interval = self.window / self.per_hour
+        self._lock = threading.Lock()
+        self._stamps: list[float] = []
+        self._next_ok = 0.0
+        self.count = 0
+
+    def acquire(self, label: str = "") -> None:
+        announced = False
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                self._stamps = [s for s in self._stamps if now - s < self.window]
+                wait = max(0.0, self._next_ok - now)
+                if len(self._stamps) >= self.per_hour:
+                    wait = max(wait, self.window - (now - self._stamps[0]) + 1.0)
+                if wait <= 0:
+                    self._stamps.append(now)
+                    self._next_ok = now + self.min_interval
+                    self.count += 1
+                    return
+                used = len(self._stamps)
+            if wait > 5 and not announced:
+                announced = True
+                safe_print(f"    ⏳ 限速等待 {wait:.0f}s（滚动 1 小时内已发起 {used}/{self.per_hour} 篇）"
+                           f"{' · ' + label if label else ''}")
+            time.sleep(min(wait, 5.0))
+
+
+_limiter: Optional[RateLimiter] = None
 
 
 def _session() -> requests.Session:
@@ -70,15 +237,27 @@ def safe_print(*args, **kwargs) -> None:
 
 # ============================ CDP 代理调用 ============================
 
+class ScienceDirectBlocked(Exception):
+    """请求被拦在 ScienceDirect 之前，条目交用户手动下载。"""
+
+
+def guarded_result(response: requests.Response) -> dict:
+    response.raise_for_status()
+    result = response.json()
+    if result.get("blockedNavigation"):
+        raise ScienceDirectBlocked(result["blockedNavigation"])
+    return result
+
+
 def proxy_new_tab(url: str = "about:blank") -> str:
-    r = _session().get(f"{PROXY}/new", params={"url": url}, timeout=30)
-    d = r.json()
-    return d.get("targetId") or d.get("id")
+    r = _session().get(f"{PROXY}/guarded/new", params={"url": url}, timeout=30)
+    return guarded_result(r)["targetId"]
 
 
 def proxy_navigate(tid: str, url: str) -> dict:
-    return _session().get(f"{PROXY}/navigate",
-                          params={"target": tid, "url": url}, timeout=TIMEOUT_NAV).json()
+    r = _session().get(f"{PROXY}/guarded/navigate",
+                       params={"target": tid, "url": url}, timeout=TIMEOUT_NAV)
+    return guarded_result(r)
 
 
 def proxy_close(tid: str) -> None:
@@ -88,17 +267,31 @@ def proxy_close(tid: str) -> None:
         pass
 
 
+def proxy_front(tid: str) -> None:
+    """把标签页切到前台，方便用户手动完成机器人验证。"""
+    try:
+        _session().get(f"{PROXY}/front", params={"target": tid}, timeout=10)
+    except Exception:
+        pass
+
+
 def proxy_eval(tid: str, js: str, timeout: int = TIMEOUT_EVAL) -> Any:
     """执行 JS 并把结果解包成 python 值。"""
-    r = _session().post(f"{PROXY}/eval", params={"target": tid}, data=js, timeout=timeout)
-    val = r.json().get("value", "")
+    r = _session().post(f"{PROXY}/eval", params={"target": tid, "guard": SD_GUARD},
+                        data=js, timeout=timeout)
+    reply = guarded_result(r)
+    val = reply.get("value", "")
     if isinstance(val, dict):
         val = val.get("value", val)
     if isinstance(val, str):
         try:
             val = json.loads(val)
-        except Exception:
+        except ValueError:
             pass
+    if isinstance(val, dict) and val.get("ok") is False:
+        blocked_url = val.get("blockedScienceDirect") or reply.get("blockedFetch")
+        if blocked_url:
+            raise ScienceDirectBlocked(blocked_url)
     return val
 
 
@@ -187,6 +380,8 @@ def doi_landing_via_browser(doi: str) -> str:
                 return href
             time.sleep(2)
         return ""
+    except ScienceDirectBlocked:
+        raise
     except Exception:
         return ""
     finally:
@@ -263,6 +458,9 @@ def resolve_publisher_url(row: dict) -> str:
 
 def resolve_elsevier_pii(doi: str) -> str:
     """把 Elsevier DOI 解析成真实 PII。
+
+    ⚠️ v7 起**不再被 download_one 调用**：ScienceDirect 条目一律转手动下载，
+    不再需要解析 PII。保留此函数仅供调试/手动核对。
 
     坑：Elsevier 的 PII（如 S0926337324011597）无法从 DOI 推导，
     只能通过 doi.org 的 302 重定向拿到最终 URL 后解析。
@@ -376,7 +574,13 @@ FETCH_JS = """(async () => {
     };
     uniq.sort((a,b) => (isMain(b)?1:0) - (isMain(a)?1:0));
 
+    const sdMarkers = """ + json.dumps(SD_HOST_MARKERS) + r""";
+    let blockedScienceDirect = '';
     for (const u of uniq) {
+        if (sdMarkers.some(domain => u.toLowerCase().includes(domain))) {
+            blockedScienceDirect ||= u;
+            continue;
+        }
         try {
             const r = await fetch(u, {credentials: 'include'});
             if (!r.ok) continue;
@@ -399,7 +603,7 @@ FETCH_JS = """(async () => {
         } catch (e) { /* 试下一个候选 */ }
     }
     return JSON.stringify({ok: false, why: 'no-pdf-bytes', n: uniq.length,
-                           cands: uniq.slice(0, 4),
+                           blockedScienceDirect, cands: uniq.slice(0, 4),
                            title: document.title,
                            text: document.body.innerText.replace(/\\s+/g,' ').slice(0, 200)});
 })()"""
@@ -412,6 +616,10 @@ FETCH_JS = """(async () => {
 # 正确姿势：导航到 PDF URL（Sec-Fetch-Dest: document）→ 浏览器内联渲染 →
 # 此时 location.href 已在 pdf.sciencedirectassets.com 域内 → 同源 fetch 取字节。
 SELF_FETCH_JS = """(async () => {
+    const sdMarkers = """ + json.dumps(SD_HOST_MARKERS) + """;
+    if (sdMarkers.some(domain => location.href.toLowerCase().includes(domain))) {
+        return JSON.stringify({ok: false, blockedScienceDirect: location.href});
+    }
     try {
         const r = await fetch(location.href, {credentials: 'include'});
         if (!r.ok) return JSON.stringify({ok:false, why:'http-'+r.status,
@@ -514,11 +722,12 @@ def selfcheck_js() -> list[str]:
       1. `node --check`  —— 静态语法
       2. 在 mock DOM 里真跑一遍 —— 捕获运行时异常（静态检查查不出双重转义）
     """
+    import shutil
+
     errors: list[str] = []
     node = None
-    for cand in ("/Users/zhang/.workbuddy/binaries/node/versions/22.22.2-6/bin/node",
-                 "/opt/homebrew/bin/node", "/usr/local/bin/node", "node"):
-        import shutil
+    workbuddy_node = Path.home() / ".workbuddy/binaries/node/versions/22.22.2-6/bin/node"
+    for cand in (str(workbuddy_node), "/opt/homebrew/bin/node", "/usr/local/bin/node", "node"):
         found = shutil.which(cand)
         if found:
             node = found
@@ -662,37 +871,106 @@ def _page_state(tid: str) -> dict:
     return {}
 
 
-def _is_cf_challenge(state: dict) -> bool:
-    """判断当前页是不是 Cloudflare 机器人验证页。"""
-    txt = (state.get("text") or "").lower()
-    title = (state.get("title") or "").lower()
-    markers = ("are you a robot", "captcha challenge", "请稍候", "checking your browser",
-               "enable javascript and cookies", "just a moment")
-    return any(m in txt or m in title for m in markers)
+def _verification_message(state: dict) -> str:
+    """识别「可人工完成的机器人验证」页面。
 
-
-def _is_publisher_error(state: dict) -> str:
-    """识别出版商自己的错误页（区别于 CF 挑战与付费墙）。
-
-    实测：ScienceDirect 在出口 IP 被临时限流时，返回
-      "There was a problem providing the content you requested ...
-       Reference number: xxxx  IP Address: 1.2.3.4"
-    这类页面**看起来像 HTML 错误页，但不是本地 skill 的问题** ——
-    请求已到达出版商，是对方拒绝了该 IP / 该会话。
-    识别出来才能给出正确提示，否则会被误报成「没有 PDF 链接」。
+    这类页面（Cloudflare Turnstile、unusual traffic、captcha 等）**不是硬失败** ——
+    用户可以自己在浏览器里点一下。非 ScienceDirect 出版商会把标签页切到前台并等待。
     """
     txt = (state.get("text") or "")
     low = txt.lower()
-    if "problem providing the content you requested" in low:
-        import re
-        ref = re.search(r"reference number:\s*(\w+)", txt, re.I)
-        ip = re.search(r"ip address:\s*([\d.]+)", txt, re.I)
-        bits = ["ScienceDirect 拒绝了该请求"]
-        if ref:
-            bits.append(f"参考号 {ref.group(1)}")
-        if ip:
-            bits.append(f"出口 IP {ip.group(1)}")
-        return " ".join(bits) + " —— 通常是出版商对该出口 IP 的临时限流（等几分钟或换网络再试）"
+    title = (state.get("title") or "").lower()
+    markers = (
+        "are you a robot", "captcha challenge", "请稍候", "checking your browser",
+        "enable javascript and cookies", "just a moment", "verify you are human",
+        "unusual traffic", "automated access", "bot detection",
+        "pardon our interruption", "incapsula",
+    )
+    hit = next((m for m in markers if m in low or m in title), "")
+    return f"机器人验证/自动化风控：{hit}" if hit else ""
+
+
+def _is_cf_challenge(state: dict) -> bool:
+    """判断当前页是不是 Cloudflare 机器人验证页（保留给旧调用方）。"""
+    return bool(_verification_message(state))
+
+
+def _wait_for_manual_verification(tid: str, url: str, why: str, timeout: int) -> bool:
+    """把验证页切到前台，等待用户手动完成后继续。
+
+    返回 True = 验证已通过，可以继续取 PDF；False = 超时（调用方按导航预算决定是否再试）。
+    """
+    safe_print(f"    ⏸ 需要人工完成机器人验证：{why}")
+    safe_print(f"       已将该标签页切到前台：{url[:110]}")
+    safe_print(f"       请在 Edge 中完成验证；最多等待 {timeout}s，通过后自动继续。")
+    proxy_front(tid)
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(3)
+        st = _page_state(tid)
+        if not _verification_message(st):
+            safe_print("    ✓ 验证已通过，继续取 PDF")
+            return True
+    safe_print(f"    ⏭ 等待 {timeout}s 仍未通过验证")
+    return False
+
+
+def _is_rate_limit(state: dict) -> str:
+    """识别「硬限流」页面 —— 用户无法通过点击解决，必须停止对该出版商的请求。
+
+    只匹配明确的限流措辞：
+      - HTTP 429 / Too Many Requests / rate limit
+      - ScienceDirect: "There was a problem providing the content you requested"
+      - 明确的 WAF 拒绝："Request Rejected" / "temporarily blocked/restricted"
+
+    注意：unusual traffic / verify you are human / captcha 等属于**可人工验证**页面，
+    由 _verification_message() 处理，不在这里触发熔断。
+    """
+    txt = (state.get("text") or "")
+    low = txt.lower()
+    title = (state.get("title") or "").lower()
+
+    markers = (
+        "too many requests",
+        "rate limit",
+        "rate-limit",
+        "请求过于频繁",
+        "访问过于频繁",
+        "请求太多",
+        "problem providing the content you requested",
+        "request rejected",
+        "temporarily blocked",
+        "temporarily restricted",
+    )
+    hit = next((m for m in markers if m in low or m in title), "")
+    if not hit and re.search(r"http\s*429|429\s*too many", low):
+        hit = "http 429"
+    if not hit:
+        return ""
+
+    # 尽量把出版商给的追踪信息带出来，方便用户判断/申诉
+    ref = re.search(r"reference number:\s*(\w+)", txt, re.I)
+    ip = re.search(r"ip address:\s*([\d.]+)", txt, re.I)
+    extra = []
+    if ref:
+        extra.append(f"参考号 {ref.group(1)}")
+    if ip:
+        extra.append(f"出口 IP {ip.group(1)}")
+    tail = f"（{'，'.join(extra)}）" if extra else ""
+    return f"出版商限流：{hit}{tail}"
+
+
+def _is_publisher_error(state: dict) -> str:
+    """识别出版商的「非限流类」错误页（区别于 CF 挑战、限流与付费墙）。
+
+    这里只处理订阅不足 / 机构认证失效等普通失败：换下一条路线或重试仍可能成功。
+    限流与反机器人页面由 _is_rate_limit() 优先识别，命中后会直接熔断整批。
+    """
+    txt = (state.get("text") or "")
+    low = txt.lower()
+    # 注意：ScienceDirect 的 "problem providing the content you requested"
+    # 属于限流，已在 _is_rate_limit() 中优先识别并触发整批熔断，这里不再重复处理。
     if "access denied" in low or "403 forbidden" in low:
         return "出版商返回 403（机构授权未生效，检查 WebVPN 登录态）"
     if "sign in" in low and "purchase" in low and "subscribe" in low:
@@ -770,54 +1048,104 @@ def _harvest_candidates(tid: str) -> list[str]:
     return []
 
 
-def _try_route(url: str, wait: float) -> tuple[Optional[bytes], str, bool]:
-    """在独立 tab 里走一条路径取字节。返回 (bytes, 说明, 是否命中CF挑战)。
+def _try_route(url: str, wait: float,
+               budget: NavBudget) -> tuple[Optional[bytes], str, bool, str]:
+    """在独立 tab 里走一条路径取字节。
+
+    返回 (bytes, 说明, 是否命中验证页, 需人工处理原因)。
+
+    - 需人工处理原因非空：本篇因硬限流、导航预算耗尽或 ScienceDirect 链接被拦截而停止。
+    - 命中验证页且用户没点：**不终止**，交给调用方在预算内换下一条路线
+      （v7：允许二次导航，但单篇累计不超过 MAX_NAV_PER_ITEM 次）。
 
     三层取字节策略（层层降级）：
       1. 当前页已是 PDF            → 同源 fetch(location.href)
       2. 落地页内找链接后 fetch     → 页面内 fetch(候选 URL)
       3. 导航到候选链接再同源 fetch  → 兜底，用于「fetch 被拦但导航放行」的出版社
-         （OUP / ScienceDirect / IEEE 属于这类）
     """
+    if not budget.take():
+        return None, "已达单篇加载/导航上限", False, _budget_msg(budget)
+
     tid = None
     try:
         tid = proxy_new_tab()
         proxy_navigate(tid, url)
         time.sleep(wait)
         state = _wait_ready(tid)
-        if _is_cf_challenge(state):
-            txt = (state.get("text") or "")[:90]
-            return None, f"Cloudflare 机器人验证拦截: {txt}", True
+
+        # ---- 机器人验证：切前台等用户点；没点就按预算换路线 ----
+        ver = _verification_message(state)
+        if ver:
+            budget.note_verify()
+            if not _wait_for_manual_verification(tid, url, ver, budget.verify_timeout()):
+                return None, f"机器人验证未完成：{ver}", True, ""
+            state = _page_state(tid)
+
+        # ---- 硬限流：用户点不了，本篇立刻停止 ----
+        rate_msg = _is_rate_limit(state)
+        if rate_msg:
+            return None, rate_msg, False, rate_msg
+
+        if _verification_message(state):
+            budget.note_verify()
+            return None, "机器人验证未通过", True, ""
+
         pub_err = _is_publisher_error(state)
         if pub_err:
-            return None, pub_err, False
+            return None, pub_err, False, ""
 
         data, why = _pull_bytes(tid)
         if data is not None:
-            return data, why, False
+            return data, why, False, ""
 
         # ---- 策略 3：导航到候选 PDF 链接 → 同源取字节 ----
         cands = _harvest_candidates(tid)
         for cu in cands[:3]:
+            if is_sd_url(cu):
+                raise ScienceDirectBlocked(cu)
+            if not budget.take():
+                return None, "已达单篇加载/导航上限", False, _budget_msg(budget)
             try:
                 proxy_navigate(tid, cu)
                 time.sleep(5)
                 st = _page_state(tid)
+
+                ver = _verification_message(st)
+                if ver:
+                    budget.note_verify()
+                    if not _wait_for_manual_verification(tid, cu, ver, budget.verify_timeout()):
+                        return None, f"机器人验证未完成：{ver}", True, ""
+                    st = _page_state(tid)
+
+                rate_msg = _is_rate_limit(st)
+                if rate_msg:
+                    return None, rate_msg, False, rate_msg
+
                 if "pdf" in (st.get("ct") or "").lower():
                     res = proxy_eval(tid, SELF_FETCH_JS, timeout=TIMEOUT_EVAL)
                     if isinstance(res, dict) and res.get("ok"):
                         d2, n2 = _drain(tid, int(res["size"]), f"导航同源 {cu[:60]}")
                         if d2:
-                            return d2, n2, False
+                            return d2, n2, False, ""
+            except ScienceDirectBlocked:
+                raise
             except Exception:
                 continue
 
-        return None, why, False
+        return None, why, False, ""
+    except ScienceDirectBlocked:
+        reason = "已拦截 ScienceDirect 链接，转入手动清单"
+        return None, reason, False, reason
     except Exception as e:
-        return None, f"{type(e).__name__}: {str(e)[:80]}", False
+        return None, f"{type(e).__name__}: {str(e)[:80]}", False, ""
     finally:
         if tid:
             proxy_close(tid)
+
+
+def _budget_msg(budget: NavBudget) -> str:
+    return (f"该篇已累计加载/导航 {budget.verify_navs} 次（上限 {budget.limit}），"
+            "用户未完成人机验证 → 停止访问本篇")
 
 
 def _save(out_path: Path, data: bytes, row: dict) -> tuple[Optional[str], str]:
@@ -830,14 +1158,20 @@ def _save(out_path: Path, data: bytes, row: dict) -> tuple[Optional[str], str]:
     return reason, ""
 
 
-def download_one(row: dict, out_dir: Path, retries: int, force: bool) -> tuple[str, str, int, str]:
+def download_one(row: dict, out_dir: Path, retries: int, force: bool,
+                 nav_limit: int = MAX_NAV_PER_ITEM) -> tuple[str, str, int, str]:
+    """下载单篇。返回 (状态, filename, 字节数, 说明)。
+
+    状态：ok / skip / fail / manual（需人工处理，写入 pending 状态文件）/
+          sd_manual（落到 ScienceDirect，转手动下载清单）
+    """
     filename = (row.get("filename") or "").strip()
     if not filename:
         return ("fail", filename, 0, "TSV 缺 filename")
 
     out_path = out_dir / filename
 
-    # 已有文件：先校验，通过就跳过；不通过则重下
+    # 已有文件：先校验，通过就跳过；不通过则重下（skip 不消耗限速额度）
     if out_path.exists() and not force:
         existing = out_path.read_bytes()
         good, why = validate_pdf(existing, row)
@@ -848,18 +1182,35 @@ def download_one(row: dict, out_dir: Path, retries: int, force: bool) -> tuple[s
     doi = (row.get("doi") or "").strip()
     tsv_url = (row.get("url") or "").strip()
 
+    # ScienceDirect：清单级判定（主流程已分流，这里是双保险）
+    if is_science_direct_row(row):
+        return ("sd_manual", filename, 0, "属于 ScienceDirect，转入手动下载清单")
+
+    budget = NavBudget(nav_limit)
+
+    # ---------- 全局限速：真正要发请求之前先取号 ----------
+    if _limiter is not None:
+        _limiter.acquire(filename)
+
     # ---------- 组装候选路线（按优先级）----------
     # 实测结论（14 家出版社横评）：
     #   路线 1 落地页(带 PDF 链接)   → 覆盖 Science/SciRep/Springer/MDPI/Frontiers/T&F/APS/OUP/IEEE
     #   路线 2 PDF 直链               → 覆盖 ACS/Wiley/RSC（落地页会撞 CF，直链通）
-    #   路线 3 libproxy + 落地页      → 覆盖 Elsevier 等 CF 拦截型
+    #   路线 3 libproxy + 落地页      → 覆盖被 CF 拦截的出版社
     routes: list[tuple[str, str]] = []   # (标签, 原始 URL，未做 libproxy 包装)
     tried: set[tuple[str, str]] = set()
+    sd_hit = ""
 
     def add(label: str, url: str) -> None:
         # 去重键必须含标签 —— 同一 URL 的「直连」与「libproxy」是两条不同路线
+        nonlocal sd_hit
+        if not url:
+            return
+        if is_sd_url(url):
+            sd_hit = sd_hit or url
+            return          # ScienceDirect 路线一律不加入
         key = (label, url)
-        if url and key not in tried:
+        if key not in tried:
             tried.add(key)
             routes.append((label, url))
 
@@ -868,11 +1219,19 @@ def download_one(row: dict, out_dir: Path, retries: int, force: bool) -> tuple[s
     if tsv_url and not re.search(r"\.pdf($|\?)|/pdfdirect|/pdfft|/articlepdf|stamp", tsv_url, re.I):
         landing = tsv_url
     if not landing and doi:
+        if not budget.take():
+            return ("manual", filename, 0, _budget_msg(budget))
         # 关键：必须在浏览器里解析 doi.org 跳转，拿到出版社真实落地页
         # （Crossref 给的 https://doi.org/... 是跳转地址，直接用会落空）
-        landing = doi_landing_via_browser(doi)
+        try:
+            landing = doi_landing_via_browser(doi)
+        except ScienceDirectBlocked:
+            return ("sd_manual", filename, 0, "DOI 重定向到 ScienceDirect，已拦截并转入手动清单")
         if landing:
             safe_print(f"    {filename} 落地页: {landing[:78]}")
+            if is_sd_url(landing):
+                return ("sd_manual", filename, 0,
+                        f"doi.org 解析到 ScienceDirect（{landing[:80]}），转入手动下载清单")
     if landing:
         add("落地页", landing)
         add("落地页(libproxy)", landing)
@@ -901,26 +1260,16 @@ def download_one(row: dict, out_dir: Path, retries: int, force: bool) -> tuple[s
             add("IEEE落地页", f"https://ieeexplore.ieee.org/document/{doi}")
 
     if not routes:
+        if sd_hit:
+            return ("sd_manual", filename, 0, f"可用路线全部落在 ScienceDirect（{sd_hit[:80]}），转入手动下载清单")
         return ("fail", filename, 0, "无法确定任何可用 URL（缺 doi 或 url）")
-
-    # Elsevier 的 PII 解析（DOI 推不出 PII，必须先换成真实 PII）
-    pii_cache: dict[str, str] = {}
-    if doi.lower().startswith("10.1016/"):
-        pii = resolve_elsevier_pii(doi)
-        if pii:
-            pii_cache[doi] = pii
-            safe_print(f"    {filename} PII 解析成功: {pii}")
-        else:
-            return ("fail", filename, 0, "Elsevier PII 解析失败（doi.org 重定向未拿到 PII）")
 
     last_err = ""
     cf_routes: list[str] = []   # 记录哪些路线撞了 CF 挑战（用于最终归因）
-    for attempt in range(1, retries + 1):
+    blocked = False             # 撞过机器人验证 → 本篇不再进入下一轮重试
+    for attempt in range(1, max(1, retries) + 1):
         for label, raw_url in routes:
             target = raw_url
-            # PII 替换必须在 libproxy 包装之前做
-            if pii_cache and f"/doi/{doi}" in target:
-                target = target.replace(f"/doi/{doi}", f"/pii/{pii_cache[doi]}")
             if "libproxy" in label:
                 target = libproxy_entry(target)
 
@@ -928,15 +1277,24 @@ def download_one(row: dict, out_dir: Path, retries: int, force: bool) -> tuple[s
             if "libproxy" in label:
                 # libproxy 会话是浏览器级共享状态，必须串行访问
                 with _libproxy_lock:
-                    data, why, cf_hit = _try_route(target, wait)
+                    data, why, cf_hit, manual_reason = _try_route(target, wait, budget)
             else:
-                data, why, cf_hit = _try_route(target, wait)
+                data, why, cf_hit, manual_reason = _try_route(target, wait, budget)
+
+            # 硬限流 / 导航预算耗尽 / 候选链接落到 ScienceDirect：本篇立刻停止
+            if manual_reason:
+                if "ScienceDirect" in manual_reason:
+                    return ("sd_manual", filename, 0, manual_reason)
+                return ("manual", filename, 0, f"[{label}] {manual_reason}")
+
             if data is None:
                 if cf_hit:
                     cf_routes.append(label)
-                    # 直连撞 CF 是**预期情况**，不是故障 —— libproxy 路线会自动接手。
-                    # 但要让用户看见，否则会误以为「整条链都挂了」。
-                    safe_print(f"    {filename} [{label}] 撞 Cloudflare 机器人验证 → 自动改走后续路线")
+                    blocked = True
+                    safe_print(f"    {filename} [{label}] 机器人验证未完成 → "
+                               f"换下一条路线（该篇累计 {budget.verify_navs}/{budget.limit} 次访问）")
+                    if budget.exhausted:
+                        break
                 last_err = f"[{label}] {why[:110]}"
                 continue
 
@@ -945,6 +1303,9 @@ def download_one(row: dict, out_dir: Path, retries: int, force: bool) -> tuple[s
                 return ("ok", filename, len(data), f"{reason}（{label}）")
             last_err = f"[{label}] {err}"
 
+        # 撞过机器人验证就不再重试：重试只会加重出版商风控
+        if blocked:
+            break
         if attempt < retries:
             time.sleep(5 * attempt)
 
@@ -952,9 +1313,8 @@ def download_one(row: dict, out_dir: Path, retries: int, force: bool) -> tuple[s
     # 否则最后一根路线的错误会覆盖掉真正的关键信息。
     if cf_routes:
         cf_desc = "、".join(cf_routes)
-        hint = (f"（{cf_desc} 撞了 Cloudflare 机器人验证；"
-                f"libproxy 智能网关路线也已尝试）")
-        return ("fail", filename, 0, f"{hint} 最后一次错误: {last_err or '未知错误'}")
+        return ("manual", filename, 0,
+                f"机器人验证未通过（{cf_desc}），该篇已累计访问 {budget.verify_navs} 次后停止")
     return ("fail", filename, 0, last_err or "未知错误")
 
 
@@ -1008,15 +1368,105 @@ def read_rows(tsv: Path, limit: int = 0) -> list[dict]:
     return rows
 
 
+# ============================ ScienceDirect 分流与手动清单 ============================
+
+SD_MANIFEST_NAME = "sciencedirect_manual.tsv"
+
+SD_NOTICE = """\
+┌──────────────────────────────────────────────────────────────┐
+│ ⚠️  关于 ScienceDirect 的重要说明（请先读）                  │
+│                                                              │
+│ ScienceDirect 会监测自动化下载程序，并可能就此向厦门大学    │
+│ 图书馆/机构发出警告。因此本工具**不会自动下载任何           │
+│ ScienceDirect（sciencedirect.com）文献**。                  │
+│                                                              │
+│ 清单中属于 ScienceDirect 的条目会被单独拆出来，写进         │
+│ {manifest}
+│ 请你在浏览器里手动逐篇下载（已登录 WebVPN 的 Edge 即可）。  │
+└──────────────────────────────────────────────────────────────┘
+"""
+
+
+def split_science_direct(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """把清单拆成 (可自动下载, 需手动下载的 ScienceDirect)。"""
+    auto: list[dict] = []
+    sd: list[dict] = []
+    for r in rows:
+        (sd if is_science_direct_row(r) else auto).append(r)
+    return auto, sd
+
+
+def write_sd_manifest(sd_rows: list[dict], out_dir: Path) -> Path:
+    """把 ScienceDirect 条目写成可手动下载的 TSV。"""
+    path = out_dir / SD_MANIFEST_NAME
+    cols = ["filename", "manual_url", "doi", "title", "journal", "year", "note"]
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f, delimiter="\t")
+        w.writerow(cols)
+        for r in sd_rows:
+            w.writerow([
+                r.get("filename", ""),
+                manual_entry_url(r),
+                r.get("doi", ""),
+                r.get("title", ""),
+                r.get("journal", ""),
+                r.get("year", ""),
+                "ScienceDirect：请手动下载（自动化会被监测并可能招致机构警告）",
+            ])
+    return path
+
+
+# ============================ pending 状态（验证未通过的条目）=========================
+
+def _pending_path(out_dir: Path) -> Path:
+    return out_dir / PENDING_STATE_NAME
+
+
+def load_pending(out_dir: Path) -> dict:
+    p = _pending_path(out_dir)
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_pending(out_dir: Path, data: dict) -> None:
+    try:
+        _pending_path(out_dir).write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        safe_print(f"  ! 写 pending 状态失败: {type(e).__name__}")
+
+
 def main() -> int:
+    global _limiter
+
     ap = argparse.ArgumentParser(description="批量 PDF 下载（WebVPN + CDP）")
     ap.add_argument("--tsv", default=str(DEFAULT_TSV), help="清单 TSV 路径")
     ap.add_argument("--out", default=str(DEFAULT_OUT), help="PDF 输出目录")
     ap.add_argument("--limit", type=int, default=0, help="最多下载几篇（0=全部）")
     ap.add_argument("--workers", type=int, default=3, help="并发数")
-    ap.add_argument("--retries", type=int, default=2, help="单篇重试次数")
+    ap.add_argument("--retries", type=int, default=2,
+                    help="单篇重试次数（仅用于网络/校验等普通错误；撞过验证页的条目不再重试）")
     ap.add_argument("--no-skip", action="store_true", help="即使已存在也重新下载")
+    ap.add_argument("--rate-per-hour", type=int,
+                    default=os.environ.get("XMU_RATE_PER_HOUR", MAX_RATE_PER_HOUR),
+                    help=f"滚动 1 小时窗口内的启动上限（1–{MAX_RATE_PER_HOUR}，默认 {MAX_RATE_PER_HOUR}）")
+    ap.add_argument("--max-nav", type=int,
+                    default=os.environ.get("XMU_MAX_NAV_PER_ITEM", MAX_NAV_PER_ITEM),
+                    help=f"从首次遇到验证页算起的单篇导航上限（1–{MAX_NAV_PER_ITEM}，默认 {MAX_NAV_PER_ITEM}）")
+    ap.add_argument("--retry-manual", action="store_true",
+                    help="重新尝试上次「验证未通过」的条目（默认跳过，避免反复打扰出版社）")
     args = ap.parse_args()
+
+    try:
+        nav_limit = checked_limit(args.max_nav, MAX_NAV_PER_ITEM, "--max-nav / XMU_MAX_NAV_PER_ITEM")
+        _limiter = RateLimiter(args.rate_per_hour)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     tsv = Path(args.tsv)
     out_dir = Path(args.out)
@@ -1025,7 +1475,34 @@ def main() -> int:
         return 1
 
     rows = read_rows(tsv, args.limit)
-    total = len(rows)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---------- 步骤 0：ScienceDirect 分流（必须先做，并明确告知用户）----------
+    auto_rows, sd_rows = split_science_direct(rows)
+    print(SD_NOTICE.format(manifest=(out_dir / SD_MANIFEST_NAME).resolve()))
+    if sd_rows:
+        manifest = write_sd_manifest(sd_rows, out_dir)
+        print(f"需你手动下载的 ScienceDirect 文献共 {len(sd_rows)} 篇：")
+        for i, r in enumerate(sd_rows, 1):
+            print(f"  {i:>3}. {r.get('filename','')}")
+            print(f"       {manual_entry_url(r)}")
+        print(f"\n→ 已写入清单：{manifest.resolve()}")
+        print("  （脚本不会对这些条目发起任何请求）\n")
+    else:
+        print("清单阶段未识别到 ScienceDirect 条目，运行中会检查跳转和 PDF 链接。\n")
+
+    # ---------- 步骤 0.5：跳过上次「验证未通过」的条目 ----------
+    pending = load_pending(out_dir)
+    todo_rows: list[dict] = []
+    held: list[tuple[str, str]] = []
+    for r in auto_rows:
+        fn = r.get("filename", "")
+        if fn in pending and not args.retry_manual:
+            held.append((fn, pending[fn].get("why", "")))
+        else:
+            todo_rows.append(r)
+
+    total = len(todo_rows)
 
     # 内嵌 JS 语法自检（能提前抓出正则未转义这类静默失败）
     js_errors = selfcheck_js()
@@ -1039,27 +1516,45 @@ def main() -> int:
     print("=" * 58)
     print(f"  批量 PDF 下载 (WebVPN + CDP, {args.workers} 线程)")
     print("=" * 58)
-    print(f"共 {total} 篇{'（测试模式）' if args.limit else ''}")
+    print(f"清单 {len(rows)} 篇 | 自动下载 {total} 篇 | ScienceDirect 手动 {len(sd_rows)} 篇"
+          f"{'（测试模式）' if args.limit else ''}")
+    print(f"限速：≤{args.rate_per_hour} 篇/小时（篇间隔 ≥ {_limiter.min_interval:.0f}s，滚动窗口硬上限）")
+    print(f"单篇访问上限：从首次遇到验证页起累计 ≤{nav_limit} 次导航")
     print(f"输出: {out_dir.resolve()}")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if held:
+        print(f"\n⏸ 上次验证未通过、默认不再访问的条目 {len(held)} 篇（加 --retry-manual 可重试）：")
+        for fn, why in held:
+            print(f"  ⏸ {fn}\n      {why}")
+
+    if not todo_rows:
+        print("\n没有需要自动下载的条目。")
+        return 4 if held else 0
 
     # 前置自检：代理 / 浏览器 / WebVPN 登录 —— 任一不过就别白跑
     try:
         h = _session().get(f"{PROXY}/health", timeout=5)
-        if h.status_code != 200:
-            print(f"✗ CDP 代理异常 ({h.status_code})，请先跑 scripts/preflight.py")
+        h.raise_for_status()
+        health = h.json()
+        if health.get("ok") is not True or health.get("scienceDirectGuard") != SD_GUARD:
+            print("✗ 当前 CDP 代理不支持 ScienceDirect 请求拦截，请重启代理后再运行。")
             return 1
     except Exception as e:
         print(f"✗ 连不上 CDP 代理 {PROXY}: {type(e).__name__}")
         print("  请先跑 scripts/preflight.py 查看具体缺什么")
         return 1
 
-    stats = {"ok": 0, "skip": 0, "fail": 0}
+    stats = {"ok": 0, "skip": 0, "fail": 0, "manual": 0, "sd_manual": 0}
     failures: list[tuple[str, str]] = []
+    manual: list[tuple[str, str]] = []
+    runtime_sd: list[dict] = []
+    row_by_fn = {r.get("filename", ""): r for r in auto_rows}
     t0 = time.time()
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futs = {pool.submit(download_one, r, out_dir, args.retries, args.no_skip): r for r in rows}
+        futs = {
+            pool.submit(download_one, r, out_dir, args.retries, args.no_skip, nav_limit): r
+            for r in todo_rows
+        }
         done = 0
         for fut in as_completed(futs):
             status, filename, size, note = fut.result()
@@ -1067,19 +1562,50 @@ def main() -> int:
             done += 1
             if status == "fail":
                 failures.append((filename, note))
-            icon = {"ok": "✓", "skip": "⏭", "fail": "✗"}[status]
+            elif status == "manual":
+                manual.append((filename, note))
+                pending[filename] = {"why": note, "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
+            elif status == "sd_manual":
+                if filename in row_by_fn:
+                    runtime_sd.append(row_by_fn[filename])
+            if status in ("ok", "skip"):
+                pending.pop(filename, None)
+            icon = {"ok": "✓", "skip": "⏭", "fail": "✗", "manual": "⏸", "sd_manual": "📄"}[status]
             sz = f"{size/1024:.0f}KB" if size else ""
             safe_print(f"[{done}/{total}] {icon} {filename} {sz}  {note}")
 
+    save_pending(out_dir, pending)
+
+    # 运行中才发现落在 ScienceDirect 的条目：补进手动清单
+    if runtime_sd:
+        all_sd = sd_rows + runtime_sd
+        manifest = write_sd_manifest(all_sd, out_dir)
+        print(f"\n📄 运行中有 {len(runtime_sd)} 篇被解析到 ScienceDirect，已转入手动清单：")
+        for r in runtime_sd:
+            print(f"  📄 {r.get('filename','')}  {manual_entry_url(r)}")
+        print(f"→ 手动清单已更新：{manifest.resolve()}")
+
     el = time.time() - t0
     print(f"\n{'=' * 52}")
-    print(f"完成 | {el:.0f}s | 下载 {stats['ok']} | 跳过 {stats['skip']} | 失败 {stats['fail']}")
+    print(f"完成 | {el:.0f}s | 下载 {stats['ok']} | 跳过 {stats['skip']} | 失败 {stats['fail']} "
+          f"| 待人工 {stats['manual']} | 转 ScienceDirect 手动 {len(sd_rows) + len(runtime_sd)}")
+    print(f"本次启动 {_limiter.count} 篇自动处理（限速 {args.rate_per_hour} 篇/小时）")
+    if manual:
+        print("\n⏸ 以下条目需要人工处理（撞到验证页且未通过，已停止访问该篇）：")
+        for fn, why in manual:
+            print(f"  ⏸ {fn}\n      {why}")
+        print(f"   已记入 {_pending_path(out_dir).name}，重跑默认跳过；确认可以再试时加 --retry-manual。")
+        print(f"   想多等一会儿可调大 XMU_MANUAL_VERIFY_TIMEOUT（当前 {MANUAL_VERIFY_TIMEOUT}s）。")
     if failures:
         print("\n失败明细：")
         for fn, why in failures:
             print(f"  ✗ {fn}\n      {why}")
         print("\n建议：先跑 scripts/preflight.py 确认 WebVPN 已登录，再重跑本脚本")
-    return 0 if stats["fail"] == 0 else 2
+    if stats["fail"]:
+        return 2
+    if stats["manual"] or held:
+        return 4
+    return 0
 
 
 if __name__ == "__main__":

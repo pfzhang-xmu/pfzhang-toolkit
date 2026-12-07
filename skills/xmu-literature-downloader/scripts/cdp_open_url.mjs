@@ -52,7 +52,7 @@ async function waitForComplete(proxy, target, maxMs = 45000) {
   while (Date.now() - started < maxMs) {
     try {
       last = await proxyGet(proxy, "/info", { target }, 10000);
-      if (last.ready === "complete") return last;
+      if (last.blockedNavigation || last.ready === "complete") return last;
     } catch (_) {}
     await sleep(1000);
   }
@@ -67,9 +67,18 @@ async function main() {
   }
   if (!args.url) throw new Error("--url is required");
 
-  const created = await proxyGet(args.proxy, "/new", { url: args.url }, 60000);
+  const health = await proxyGet(args.proxy, "/health", {}, 5000);
+  if (health.ok !== true || health.scienceDirectGuard !== "request-stage") {
+    throw new Error("请重启 CDP 代理以启用 ScienceDirect 请求拦截。");
+  }
+  const created = await proxyGet(args.proxy, "/guarded/new", { url: args.url }, 60000);
+  if (created.blockedNavigation) throw new Error("ScienceDirect 请求已拦截，请在浏览器中手动打开。");
   const target = created.targetId;
   const info = args.wait ? await waitForComplete(args.proxy, target) : await proxyGet(args.proxy, "/info", { target }, 10000);
+  if (info?.blockedNavigation) {
+    await proxyGet(args.proxy, "/close", { target }, 10000);
+    throw new Error("ScienceDirect 请求已拦截，请在浏览器中手动打开。");
+  }
   console.log(JSON.stringify({
     targetId: target,
     title: info?.title || null,

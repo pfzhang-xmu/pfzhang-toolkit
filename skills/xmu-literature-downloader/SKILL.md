@@ -1,13 +1,16 @@
 ---
 name: xmu-literature-downloader
-description: Use this skill whenever the user wants to use their own logged-in Xiamen University Library, WebVPN, CAS SSO, or Edge/Chrome browser session to batch-download academic PDFs from ACS, Wiley, Elsevier (ScienceDirect), RSC, Science/AAAS, and other publishers. Trigger on requests like "用厦大图书馆下载文献", "批量下载论文PDF", "WebVPN下载", "通过机构访问下载期刊论文", or when the user provides a TSV/CSV of paper URLs and wants automated downloading.
+description: Use this skill when the user wants to download academic PDFs through their own signed-in Xiamen University Library, WebVPN, CAS SSO, or Edge/Chrome browser session. It accepts a DOI list or a TSV of paper URLs, validates downloaded PDFs, and lists ScienceDirect papers for manual download. Trigger on requests like "用厦大图书馆下载文献", "批量下载论文PDF", "WebVPN下载", or "通过机构访问下载期刊论文".
 metadata:
+  version: "7.0.1"
   compatibility: Requires Microsoft Edge (or Chrome) with remote debugging, Node.js 22+, Python 3.9+, and XMU WebVPN access. Uses only user-authorized institutional access. Tested on macOS + Edge 149.
 ---
 
 # XMU Literature Downloader
 
-批量下载学术论文 PDF 的完整方案。通过厦大 WebVPN + 浏览器 CDP 协议实现全自动下载，覆盖 ACS、Wiley、Elsevier、RSC、Science 五大出版社。
+通过用户已登录的厦大图书馆或出版社浏览器会话下载论文 PDF。安装和升级见 [INSTALL.md](INSTALL.md)。
+
+> **ScienceDirect 文献交由用户手动下载**。其他出版社遇到验证页后，每篇最多导航 3 次。每个进程每滚动小时最多启动 50 篇。
 
 ## 架构概览
 
@@ -22,29 +25,75 @@ batch_download.py ──HTTP──▶ CDP Proxy (:3456) ──WebSocket──▶
   pdfs/                    每个 tab 一个 WS               publisher sites
 ```
 
-**核心原理**：不是绕过 Cloudflare，而是通过厦大 WebVPN 获得干净的机构 IP + 浏览器自动化登录，让 Cloudflare 只弹可自动解决的 JS 挑战（或根本不弹）。
+下载使用浏览器中已登录的机构会话。登录和交互验证由用户在浏览器中完成。
 
 ### v4 通用化（2026-10-21 晚）
 
 早期版本只支持 4 家出版社（ACS / Wiley / RSC / Elsevier），因为 `resolve_publisher_url()` 靠
 **DOI 前缀硬编码** URL 规则。v4 改为「**DOI → 浏览器解析真实落地页 → 落地页上找 PDF**」的
-通用路线，PDF 直链规则降级为兜底。**实测 13 家出版社零失败**（见下方实测数据）。
+通用路线，PDF 直链规则降级为兜底。下表对应 v4 验证的 13 篇样本。
 
 | 出版社 | 走通的路线 | 关键点 |
 |--------|-----------|--------|
 | ACS | 落地页 / PDF直链 | 落地页 `article-pdf` 链接 |
 | Wiley | 落地页 / PDF直链 | `advanced.onlinelibrary.wiley.com` 子域 |
 | RSC | 落地页 | 落地页同时挂主文与 SI，**必须排除 SI** |
-| Elsevier | 落地页(libproxy) | PII 需从 doi.org 解析 |
+| ~~Elsevier~~ | ~~落地页(libproxy)~~ | **⛔ v7 起不自动下载**，转手动清单（历史方案见坑 8） |
 | Science (AAAS) | 落地页 | `/doi/pdf/{DOI}?download=true` |
 | Sci Reports | 落地页 | `citation_pdf_url` meta |
 | Springer Link | 落地页 | `/content/pdf/{DOI}.pdf` |
 | MDPI | 落地页 | 路径末段就是 `/pdf` |
 | Frontiers | 落地页 | `/articles/{DOI}/pdf` |
 | Taylor & Francis | 落地页 | `/doi/pdf/{DOI}` |
-| APS | 落地页 | 期刊名在落地页 URL 里 |
+| Springer Link（The European Physical Journal C） | 落地页 | `/content/pdf/{DOI}.pdf` |
 | OUP | 落地页 | `/article-pdf/...` |
 | IEEE | **IEEE-stampPDF** | PDF 藏在 stamp 包装页的 iframe 里 |
+
+---
+
+## 批量下载规则（v7.0.1，2026-12-07）
+
+> **这一节是硬性规定，任何批量下载任务都必须按顺序执行，不得跳过、不得自行变通。**
+> 违反其中任何一条都可能导致机构收到出版商警告。
+
+### 规定 1：先向用户说明 ScienceDirect 的风险，再拆清单
+
+**接到批量下载任务的第一件事**（在跑任何命令、包括 preflight 之前），必须向用户明确说明：
+
+> ⚠️ ScienceDirect 会监测自动化下载程序，并可能就此向厦门大学图书馆/机构发出警告。
+> 因此本次任务中**属于 ScienceDirect 的文献不会自动下载**，我会把它们单独列出来交给你手动下载。
+
+然后**把清单里属于 ScienceDirect 的文献单独拆出来交给用户**：
+
+- `url` 含 `sciencedirect.com` 或 `sciencedirectassets.com` 时，直接转入手动清单。若 `url` 为空或仅指向 DOI 解析器，前缀为 `10.1016/` 的 DOI 也直接分流。
+- 自动化标签页在请求发出前拦截 `sciencedirect.com` 和 `sciencedirectassets.com`，包括 DOI、文章页和 PDF 请求的重定向。运行中识别的条目转入同一份手动清单。
+- 脚本写出 `<out>/sciencedirect_manual.tsv`（含 `filename / manual_url / doi / title / journal / year / note`）并逐条打印。把清单交给用户在普通浏览器标签页中手动下载。
+- 清单阶段识别的条目直接分流。运行中识别的条目可能已访问 DOI 解析器或其他来源页面，发往 ScienceDirect 的请求会在浏览器发出前被拦截。
+- 下载、自检和辅助下载脚本要求支持请求拦截的 CDP 代理。升级时请先退出仍在运行的旧代理，再运行 `scripts/start_cdp.sh`。`--check-libproxy` 只检查网关登录态。
+
+### 规定 2：其他出版社撞 Cloudflare/人机验证、用户没点时 —— 最多 3 次访问
+
+- 非 ScienceDirect 出版社撞到验证页时，仍会把标签页切到前台等用户手动点击
+  （首次 `XMU_MANUAL_VERIFY_TIMEOUT=180s`，之后 `XMU_MANUAL_VERIFY_RETRY_TIMEOUT=60s`）。
+- 用户未完成验证时，可以在预算内换路线。从首次遇到验证页的导航算起，单篇最多 3 次。`--max-nav` 和 `XMU_MAX_NAV_PER_ITEM` 接受 1–3，超出范围时脚本在联网前退出。
+  这条对 **Elsevier（cell.com 等非 SD 站点）与 ACS** 尤其重要 —— 反复加载只会加重风控。
+- 「验证未通过」的条目状态记为 `manual`，并写入 `<out>/.xmu_manual_pending.json`：
+  **下次重跑默认跳过，不再访问**；只有用户明确要求时才加 `--retry-manual` 重试。
+- 硬限流（429 / Too Many Requests / Request Rejected）无法靠点击解决 → 该篇立即停止。
+
+### 规定 3：其余期刊正常自动下载时，必须限速 ≤50 篇/小时
+
+- 同一进程的线程共用一个限速器。两次启动之间至少间隔 72 秒，滚动一小时最多启动 50 篇，到上限后等待窗口释放。
+- 计数单位是进入自动处理的文献。「已存在且有效」的跳过条目和清单阶段分流的条目不占额度。
+- `--rate-per-hour` 和 `XMU_RATE_PER_HOUR` 接受 1–50，超出范围时脚本在联网前退出。
+
+### 规定 4：汇报口径
+
+任务结束时必须向用户报告：
+1. ScienceDirect 手动清单的路径与篇数（逐条列出）；
+2. 自动下载成功 / 跳过 / 失败 / 待人工的篇数；
+3. 限速实际发起次数；
+4. 待人工条目（`manual`）的原因，以及「重跑默认跳过、加 `--retry-manual` 才重试」这一事实。
 
 ---
 
@@ -67,16 +116,19 @@ batch_download.py ──HTTP──▶ CDP Proxy (:3456) ──WebSocket──▶
 
 ```bash
 python3 ~/.claude/skills/xmu-literature-downloader/scripts/preflight.py --probe
+# 需要走 libproxy 网关的出版社时再加：--check-libproxy
 ```
 
 自检 4 项（任一不过就别下载）：
 
 | # | 检查项 | 通过判据 | 不通过怎么办 |
 |---|--------|---------|-------------|
-| 1 | CDP 代理 :3456 | `/health` 返回 `{"ok":true}` | `bash scripts/start_cdp.sh` |
+| 1 | CDP 代理 :3456 | `/health` 返回 `ok: true` 和 `scienceDirectGuard: "request-stage"` | 退出旧代理后运行 `bash scripts/start_cdp.sh` |
 | 2 | Edge CDP 端口 | `:9223/json/version` 返回含 `webSocketDebuggerUrl` | `bash scripts/start_cdp.sh` |
 | 3 | WebVPN 登录态 | 页面文本含「欢迎您」且 URL 不含 `/login` | **提示用户手动登录** |
-| 4 | 出版商授权 | 探针取到 `%PDF-` 魔数 | 重新登录 WebVPN，或改用 `--no-probe` 延后判定 |
+| 4 | 出版商授权 | 探针取到 `%PDF-` 魔数（用 ACS 文章做探针） | 重新登录 WebVPN，或改用 `--no-probe` 延后判定 |
+
+第 5 项（`--check-libproxy`，选检）只看 libproxy 网关登录态，**不再探测 ScienceDirect**。
 
 退出码 `0` = 全部就绪；`1` = 有阻塞项，**按提示处理完再重跑**。
 
@@ -84,7 +136,11 @@ python3 ~/.claude/skills/xmu-literature-downloader/scripts/preflight.py --probe
 
 ```bash
 python3 ~/.claude/skills/xmu-literature-downloader/batch_download.py --limit 0 --workers 3
+# 默认已限速 50 篇/小时；不要为了赶进度调大 --rate-per-hour
 ```
+
+脚本启动时会**先打印 ScienceDirect 风险说明并拆分清单**，把需手动下载的条目写进
+`<out>/sciencedirect_manual.tsv` 并逐条列出 —— **必须把这个清单原样转达给用户**。
 
 ### 登录到底提供了什么？（实测结论）
 
@@ -97,7 +153,8 @@ python3 ~/.claude/skills/xmu-literature-downloader/batch_download.py --limit 0 -
 - **必须登录** —— 登录建立了通往机构资源的授权通道（`wengine_vpn_ticket` cookie + heartbeat + 校园网出口 IP）。
   退出登录后浏览器不再走机构出口，出版社看到的是校外 IP，直接给付费墙。
 - **不必带 cookie** —— 出版社侧只认出口 IP，所以即使清了 cookie 也能拿到全文。
-- **例外** —— Elsevier/ScienceDirect 直连会被 Cloudflare 机器人校验拦住，但**已通过厦大 libproxy 智能网关攻克**（见「坑 8」），无需人工交互。
+- **ScienceDirect 例外** —— 直连会被 Cloudflare 机器人校验拦住；历史上曾用 libproxy 智能网关攻克（坑 8），
+  但 **v7 起 ScienceDirect 一律不自动下载**，改为拆分清单交用户手动处理。
 
 ---
 
@@ -201,48 +258,11 @@ def _chunk_js(start: int, end: int) -> str:
 **教训**：这坑在 v2 重写时是**真实发生**的 —— 改完代码必须真跑一遍才算验证过。
 "逻辑看着对"不等于"跑得通"。
 
-### 坑 8：Elsevier / ScienceDirect 的 Cloudflare 机器人验证 —— 已用 libproxy 智能网关攻克
+### 坑 8：ScienceDirect 返回验证页
 
-**现象**：直连 `www.sciencedirect.com` 时页面标题是「请稍候…」，
-正文是 `Are you a robot? Please confirm you are a human by completing the captcha challenge below`，
-8 轮 40 秒都不自解（需要交互点击）。
+早期版本测试 ScienceDirect 时，PDF 请求有时以 `200` 返回 Cloudflare 的 HTML 验证页。v3–v6 的历史样本包含使用厦大智能网关保存的 PDF。
 
-**穷举过的所有路径与结论**：
-
-| 尝试 | 结果 |
-|------|------|
-| 直连文章页 | CF Turnstile 交互挑战，40 s 不自解 |
-| 裸 curl 访问 | 403 |
-| 在文章页内 fetch `pdfft` 链接 | **200 + text/html ~52 KB（CF 挑战页，不是 PDF）** |
-| `api.elsevier.com` + `Accept: application/pdf` | 406 `Accept header value 'application/pdf' is restricted` |
-| `api.elsevier.com` + `httpAccept=text/xml` | 200，但**只有 412 字符元数据**（无 abstract/section/参考文献）→ `view=FULL` 需 API key |
-| `linkinghub.elsevier.com/retrieve/pii/...` | CF 挑战 |
-| **`libproxy.xmu.edu.cn/go?url=<目标URL>`** | **✓ 成功** |
-
-**解法（三步，缺一不可）**：
-
-```
-1. 导航到 https://libproxy.xmu.edu.cn/go?url=<PDF_URL>
-   └─ 厦大「电子资源智能网关」做机构认证 + URL 重写，请求带机构凭据 → CF 放行
-   └─ 页面显示 "Brought to you by: Xiamen University"
-
-2. 必须用「导航」打开 PDF，不能用 fetch
-   └─ CF 按 Sec-Fetch-Dest 区分：导航=document（放行），fetch=empty（拦成 HTML）
-   └─ 导航到 pdfft → 302 到 pdf.sciencedirectassets.com → 浏览器内联渲染 PDF
-   └─ 实测 contentType=application/pdf，URL 已落在 PDF CDN 域内
-
-3. 导航后 location.href 已在 PDF 域内 → 同源 fetch(location.href, {credentials:'include'})
-   └─ 200 + application/pdf，拿到完整字节（实测 8.5 MB / 9.8 MB）
-```
-
-**关键坑**：
-- ❌ 在文章页里用 fetch 请求 `pdfft` 链接 → 必然拿到 CF 的 HTML（52 KB），因为 fetch 不是导航
-- ❌ 以为 `api.elsevier.com` 200 就是拿到全文 → 实际只有元数据
-- ✅ 判断当前页是不是 PDF：`document.contentType === 'application/pdf'`
-- ✅ Elsevier 的 PII（如 `S0926337324011597`）**无法从 DOI 推导**，必须走 `doi.org` 的 302 重定向解析
-
-**集成方式**：`download_one()` 现在是**多路线降级链**——落地页 → libproxy 落地页 → PDF 直链 → libproxy 直链。
-`resolve_elsevier_pii()` 负责 DOI→PII 解析（仅 DOI、无 url 的清单也能跑）。
+从 v7 起，ScienceDirect 文献由用户在浏览器中通过 `<out>/sciencedirect_manual.tsv` 的链接手动下载。其他出版社仍可通过智能网关使用机构授权。
 
 ---
 
@@ -322,7 +342,7 @@ https://pubs.rsc.org/ee/article-supplement/807781/pdf/d3ee04338j2_suppl/ ← SI
 
 ### 坑 12：libproxy 会话是浏览器级共享状态 —— 并发访问会触发认证风暴
 
-**现象**：4 线程并发跑 13 篇，OUP 和 APS 随机失败，错误页是
+**现象**：4 线程并发跑 13 篇，OUP 和 EPJC 样本随机失败，错误页是
 「账号登录 / 企业微信扫码登录 / 严禁在本互联网非涉密平台传输…」—— 厦大统一认证页。
 **单线程重跑同一批立刻全过**，且 ACS 等非 libproxy 路线完全正常。
 
@@ -338,7 +358,7 @@ https://pubs.rsc.org/ee/article-supplement/807781/pdf/d3ee04338j2_suppl/ ← SI
 
 ### 坑 13：正则双重转义 —— `\\b` 在 JS 里不是词边界
 
-**现象**：SI 规则修好后，OUP/APS 反而全败，报错是 `FETCH_JS → {}`（空对象）。
+**现象**：SI 规则修好后，OUP 和 EPJC 样本均失败，报错是 `FETCH_JS → {}`（空对象）。
 
 **根因**：用 Python 脚本做字符串替换时，把 `\\b` 写成了 `\\\\b`，
 Python 字符串里输出的是 `\\b` —— **JS 正则里 `\\b` 匹配的是「字面反斜杠 + b」**，
@@ -354,6 +374,32 @@ Python 字符串里输出的是 `\\b` —— **JS 正则里 `\\b` 匹配的是�
 
 第 2 道检查在本次直接抓出了 3 个真 bug（`\\b` / `suppl\\/` / `mmc\\d`），
 全部是「静态检查通过但运行时炸」的典型。
+
+---
+
+### 坑 14：限流/机器人验证的处理策略（v7：SD 转手动 + 单篇 3 次上限 + 限速）
+
+**v7 起的下载策略**
+
+1. **ScienceDirect 不再自动下载**（`sciencedirect.com` / `sciencedirectassets.com`）
+   - 清单级：`is_science_direct_row()` 拆出 → 写 `<out>/sciencedirect_manual.tsv` → 终端逐条列出 → 用户手动下载。
+   - 运行级：CDP 在请求发出前拦截 ScienceDirect 导航、跳转和取 PDF 请求。脚本也在取字节前筛掉明确的 ScienceDirect 链接，并把需要手动下载的条目标记为 `sd_manual`。
+   - `preflight.py` 也不再探测 ScienceDirect（旧版第 5 项会真实取一篇 SD 的 PDF）。
+2. **其他出版社撞验证页**
+   - 切前台等用户手动点（首次 180 s，之后 60 s）；
+   - **用户没点 → 不终止，换下一条路线**，但该篇**累计不超过 3 次加载/导航**（`NavBudget`），
+     到顶立即停止；撞过验证页的条目不再进入重试轮次。
+   - 结果记为 `manual`，写入 `<out>/.xmu_manual_pending.json`；**重跑默认跳过**，`--retry-manual` 才重试。
+3. **硬限流**（429 / Too Many Requests / Request Rejected / temporarily blocked）
+   - 用户点不了 → 该篇立即停止（`manual`），不影响其余条目。
+4. **限速**：匀速节流（篇间隔 ≥72 s）+ 滚动 1 小时窗口硬上限 50 篇（`RateLimiter`）。
+5. 退出码：`0` = 全部成功；`1` = 环境问题；`2` = 有下载失败；`4` = 有条目待人工（含被 pending 跳过的）。
+
+**设计取舍**：SD 一律不碰（风险最高、会被监测）；其他出版社给用户一个手动点验证的机会，
+点不过最多再试两次就停，并且跨运行记住「这篇已经试过了」，避免反复打扰出版社。
+
+**历史（v5/v6，已废弃）**：v5 对所有出版社整批熔断；v6 改为「仅 ScienceDirect 熔断 + 其他出版社等人工点击」。
+v7 起 SD 直接不下载，因此熔断机制整体移除。
 
 ---
 
@@ -426,28 +472,18 @@ Python 字符串里输出的是 `\\b` —— **JS 正则里 `\\b` 匹配的是�
 - ❌ `/doi/pdfdirect/` 也不支持直接下载（isDownload=false），需要 JS fetch
 - ✅ 认证一次后 cookie 全局有效，所有 Wiley 论文都能下
 
-### Elsevier / ScienceDirect (sciencedirect.com)
+### Elsevier / ScienceDirect (sciencedirect.com) —— ⛔ v7 起改为手动下载
 
 | 项目 | 说明 |
 |------|------|
-| **URL 模式** | `https://www.sciencedirect.com/science/article/pii/{PII}/pdfft` |
-| **PII 来源** | **无法从 DOI 推导**，必须走 `doi.org` 的 302 重定向解析（`resolve_elsevier_pii()`） |
-| **Cloudflare** | 直连必撞 Turnstile 交互验证；**必须走 `libproxy.xmu.edu.cn/go?url=` 智能网关** |
-| **下载方式** | 导航到 PDF URL → 浏览器内联渲染 → 同源 `fetch(location.href)` 取字节 |
-| **速度** | ~10 秒/篇（含 PII 解析与 libproxy 跳转） |
-| **可靠性** | ~100%（2026-10-21 实测 2/2 成功） |
+| **自动化策略** | **不自动下载**。ScienceDirect 会监测自动化下载程序并可能向机构发出警告 |
+| **清单级分流** | `is_science_direct_row()`：`url` 含 sciencedirect.com / sciencedirectassets.com，或无 url 且 DOI 为 `10.1016/` |
+| **运行级拦截** | CDP 在请求发出前拦截 ScienceDirect 导航和 PDF 请求，包括重定向。需要手动下载的条目标为 `sd_manual` |
+| **交付** | `<out>/sciencedirect_manual.tsv`（filename / manual_url / doi / title / journal / year / note）+ 终端逐条打印 |
+| **手动下载方式** | 在已登录 WebVPN 的 Edge 里打开 `manual_url`，用出版商页面自带的 PDF 按钮下载 |
 
-**解法详解见「坑 8」**。核心三点：
-1. 入口用 `https://libproxy.xmu.edu.cn/go?url=<urlencode后的目标URL>`（厦大电子资源智能网关，官方支持 Elsevier ScienceDirect）
-2. **必须用「导航」打开 PDF**（CF 按 `Sec-Fetch-Dest` 区分导航与 XHR，fetch 会被拦成 HTML）
-3. 导航后 `location.href` 已在 `pdf.sciencedirectassets.com` 域内 → **同源** `fetch(location.href)` 取字节
-
-**易踩的坑**：
-- ❌ 直连 sciencedirect.com → CF Turnstile 交互挑战，脚本无法自解
-- ❌ 在文章页里 fetch `pdfft` 链接 → 200 但 content-type 是 `text/html`（CF 挑战页，~52 KB）
-- ❌ 以为 `api.elsevier.com` 返回 200 就是全文 → 实际只有 412 字符元数据
-- ❌ 用 TSV 里的假 PII（如 `j.apcatb.2024.123744`）→ 必须用 `doi.org` 解析出的真 PII
-- ✅ 页面显示 "Brought to you by: Xiamen University" = 机构凭据已生效，CF 已放行
+**Elsevier 旗下非 ScienceDirect 站点**（如 `cell.com`）：仍按普通出版社自动尝试，
+但受「单篇最多 3 次访问」与「50 篇/小时」约束。
 
 ### RSC Publishing (pubs.rsc.org)
 
@@ -502,9 +538,9 @@ correct_url = f"https://pubs.rsc.org/en/content/articlepdf/{year}/{journal}/{cod
 
 | 端点 | 方法 | 参数 | 说明 |
 |------|------|------|------|
-| `/new?url=` | GET/PUT | url | 创建新标签页 |
-| `/navigate?target=&url=` | GET | target, url | 导航已有标签页 |
-| `/eval?target=` | POST | body=JS | 在标签页执行 JavaScript |
+| `/guarded/new?url=` | GET/PUT | url | 创建新标签页并安装请求拦截 |
+| `/guarded/navigate?target=&url=` | GET | target, url | 安装拦截后导航 |
+| `/eval?target=&guard=request-stage` | POST | body=JS | 在带请求拦截的标签页执行 JavaScript |
 | `/info?target=` | GET | target | 获取标签页信息 |
 | `/close?target=` | GET | target | 关闭标签页 |
 | `/targets` | GET | — | 列出所有标签页 |
@@ -512,7 +548,7 @@ correct_url = f"https://pubs.rsc.org/en/content/articlepdf/{year}/{journal}/{cod
 
 ### 连接池设计
 
-连接池契约：每个 tab 维护一个持久 WebSocket 连接，缓存到 `pool` Map（key = targetId），2 分钟空闲自动回收；`Runtime.evaluate` 和 `Page.navigate` 共用同一连接。按请求新建连接会因频繁握手导致间歇性超时，不要改回按请求建连。
+每个标签页的导航、执行脚本和网络拦截共用同一条 WebSocket 连接。自动化标签页保持请求拦截直到关闭。用于读取已有标签页的连接会在空闲两分钟后回收。代理仅监听本机回环地址。
 
 ### WebSocket 消息格式
 
@@ -527,7 +563,7 @@ CDP 协议要求 `id` 必须是**整数**（不能是字符串），否则返回
 | 方式 | 适用出版社 | 原理 | 优点 | 缺点 |
 |------|-----------|------|------|------|
 | **页面内 JS fetch**（现行） | ACS, Wiley, RSC, Science | 落地页找 PDF 链接 → 页面内 `fetch()` → `arrayBuffer()` → base64 分块传回 | 无并发竞态、不依赖文件系统、可校验 | 需 CDP 传 base64，大文件分块多 |
-| **libproxy + 导航 + 同源 fetch** | Elsevier | 智能网关入口 → 导航打开 PDF → 同源 `fetch(location.href)` | 自动过 CF，无并发竞态 | 需先解析 PII；多一次跳转 |
+| **智能网关** | 需要网关机构认证的出版社 | 通过已登录的网关进入文章或 PDF 页面 | 复用机构授权 | 网关访问串行执行 |
 | ~~文件监控~~（已废弃） | ~~ACS~~ | Edge 自动下载到 `~/Downloads`，脚本监听移动 | 极快 | **多线程互相抢文件**，已弃用 |
 
 ### 页面内 fetch 的实现细节
@@ -576,6 +612,10 @@ Wiley 用 `/doi/pdfdirect/`，ACS 用 `/doi/pdf/`），**不要**试图用一条
 ```bash
 SKILL=~/.claude/skills/xmu-literature-downloader
 
+# 0. 【必须，最先做】向用户说明 ScienceDirect 风险，并拆分清单
+#    属于 ScienceDirect 的条目不会自动下载，会写进 <out>/sciencedirect_manual.tsv
+#    交给用户手动下载（脚本启动时也会自动做一次分流并打印清单）
+
 # 1. 启动 Edge + CDP 代理（后台任务方式，别用 & ）
 bash $SKILL/scripts/start_cdp.sh
 
@@ -585,7 +625,7 @@ bash $SKILL/scripts/start_cdp.sh
 # 3. 【必须】跑前置自检，不通过就别下载
 python3 $SKILL/scripts/preflight.py --probe
 
-# 4. 下载
+# 4. 下载（默认已限速 50 篇/小时，单篇撞验证页后最多访问 3 次）
 python3 $SKILL/batch_download.py --limit 0 --workers 3
 ```
 
@@ -593,62 +633,90 @@ python3 $SKILL/batch_download.py --limit 0 --workers 3
 
 ```
 batch_download.py
-  --tsv PATH      清单 TSV（默认 skill 目录下的 manual_download.tsv）
-  --out DIR       PDF 输出目录（默认 skill 目录下的 pdfs/）
-  --limit N       最多下载 N 篇（0 = 全部）
-  --workers N     并发线程数（默认 3）
-  --retries N     单篇重试次数（默认 2，指数退避）
-  --no-skip       即使已存在也强制重新下载
+  --tsv PATH           清单 TSV（默认 skill 目录下的 manual_download.tsv）
+  --out DIR            PDF 输出目录（默认 skill 目录下的 pdfs/）
+  --limit N            最多下载 N 篇（0 = 全部）
+  --workers N          并发线程数（默认 3）
+  --retries N          单篇重试次数（默认 2，仅用于网络/校验等普通错误；撞过验证页不再重试）
+  --no-skip            即使已存在也强制重新下载
+  --rate-per-hour N    1–50。每滚动小时的启动篇数上限。默认 50，篇间隔为 3600/N 秒
+  --max-nav N          1–3。从首次遇到验证页起的单篇导航上限，默认 3
+  --retry-manual       重新尝试上次「验证未通过」的条目（默认跳过）
 ```
 
-**退出码**：`0` = 全部成功；`1` = 环境问题（代理没起等）；`2` = 有下载失败。
+**环境变量**：`XMU_MANUAL_VERIFY_TIMEOUT`（首次等人工验证，默认 180s）、
+`XMU_MANUAL_VERIFY_RETRY_TIMEOUT`（后续几次，默认 60s）、
+`XMU_MAX_NAV_PER_ITEM`（默认 3）、`XMU_RATE_PER_HOUR`（默认 50）。
 
-### 脚本结构（v2）
+**退出码**：`0` = 全部成功；`1` = 环境问题（代理没起等）；`2` = 有下载失败；
+**`4` = 有条目待人工处理（验证未通过 / 被 pending 跳过），其余条目已正常处理**。
+（旧版的 `3 = ScienceDirect 熔断` 已随「SD 转手动下载」移除。）
+
+**产物**：
+- `<out>/sciencedirect_manual.tsv` —— 需用户手动下载的 ScienceDirect 清单
+- `<out>/.xmu_manual_pending.json` —— 验证未通过的条目（重跑默认跳过）
+
+### 脚本结构（v7）
 
 ```
 batch_download.py
+├── is_science_direct_row() / is_sd_url()   # ★ ScienceDirect 判定（清单级 + 运行级）
+├── split_science_direct() / write_sd_manifest()   # ★ 分流 + 写手动清单
+├── NavBudget                   # ★ 单篇加载/导航预算（撞验证页后 ≤3 次）
+├── RateLimiter                 # ★ 匀速节流 + 滚动窗口硬上限（50 篇/小时）
+├── load_pending() / save_pending()   # ★ 验证未通过条目的跨运行记忆
 ├── _session()                  # trust_env=False 的 requests session
 ├── resolve_publisher_url(row)  # 各出版社 URL 模式分派 + DOI 兜底
 ├── FETCH_JS / CHUNK_JS         # 页面内取字节 + 分块 base64
 ├── fetch_pdf_bytes(tid)        # 分块取回完整 PDF 字节
 ├── validate_pdf(data, row)     # ★ 魔数 + 尾标 + 页数 + 标题关键词 四重校验
-├── download_one(row, ...)      # 单篇下载（重试 + 退避 + finally 关 tab）
-└── main()                      # 线程池并行调度 + 失败明细汇总
+├── download_one(row, ...)      # 单篇下载（限速取号 + 导航预算 + 多路线降级）
+└── main()                      # SD 分流 → pending 过滤 → 线程池调度 → 汇总
 ```
 
-### download_one 执行流程（v4 多路线降级链）
+### download_one 执行流程（v7）
 
 ```
-已有文件？→ validate_pdf → 通过则 skip；不通过则重下
+已有文件？→ validate_pdf → 通过则 skip（不占限速额度）；不通过则重下
   │
-├─ 组装候选路线（4 条，按优先级）
+├─ is_science_direct_row() → 命中则返回 sd_manual（不发任何请求）
+│
+├─ RateLimiter.acquire()    ★ 匀速节流 + 滚动窗口硬上限
+│
+├─ 组装候选路线（SD 路线一律剔除，落地页解析到 SD 直接返回 sd_manual）
 │   ├─ 落地页          = doi_landing_via_browser(doi)  ★ 通用化的关键
-│   ├─ 落地页(libproxy) = 同上 URL 经 libproxy 包装
+│   ├─ 落地页(libproxy)
 │   ├─ PDF直链         = build_pdf_url(doi)（按 DOI 前缀硬编码，兜底用）
 │   ├─ PDF直链(libproxy)
 │   └─ [IEEE 专用] IEEE-stampPDF（arnumber 从落地页 URL 提取）
 │
-├─ 若是 Elsevier → resolve_elsevier_pii() 解析 PII（替换必须在 libproxy 包装之前）
-│
 └─ for attempt in 1..retries:
     for (label, url) in 路线:
+        ├─ NavBudget.take() —— 撞过验证页后累计超过 3 次 → 立即停止本篇
         ├─ libproxy 路线加全局锁串行（会话是浏览器级共享状态）
         ├─ 导航 → _wait_ready()（等 SPA 渲染）
-        ├─ _is_cf_challenge() → 换下一条路线
-        ├─ _is_publisher_error() → 换下一条路线（如 ScienceDirect 限流）
+        ├─ _verification_message() 机器人验证页：
+        │   ├─ NavBudget.note_verify()（开始计数）
+        │   ├─ proxy_front() 切前台 + 等用户点击（首次 180s / 之后 60s）
+        │   ├─ 通过 → 继续取 PDF
+        │   └─ 没点 → 换下一条路线（预算内），预算耗尽则停止本篇
+        ├─ _is_rate_limit() 硬限流 → 该篇立即停止（manual）
+        ├─ 候选链接落在 ScienceDirect → sd_manual
+        ├─ _is_publisher_error() → 换下一条路线（订阅/认证类，普通失败）
         ├─ _pull_bytes() 三层降级：
         │   ├─ ① contentType 是 application/pdf？→ 同源 fetch(location.href) ★
         │   ├─ ② 落地页找 PDF 链接（4 类来源：a[href]/meta/iframe/data-*）→ fetch
-        │   └─ ③ 导航到候选链接 → 同源 fetch（OUP/Elsevier/IEEE 属这类）
+        │   └─ ③ 导航到候选链接 → 同源 fetch（OUP/IEEE 属这类）
         └─ validate_pdf → 通过则落盘 ✓
+    └─ 撞过验证页 → 本篇不再进入下一轮重试
 ```
 
 ★ 同源 fetch 是关键：CF 按 Sec-Fetch-Dest 区分导航与 XHR。
   导航打开的 PDF（location.href 已在 PDF 域内）用 fetch(location.href) 才不会被拦。
 
-### v4 实测数据（2026-10-21 晚，13 家出版社横评）
+### v4 实测数据（2026-10-21 晚，13 篇样本）
 
-清单只给 DOI（不给 url），4 线程并发，**13/13 零失败，123 s**：
+当时用仅含 DOI 的清单进行 4 线程测试，13 篇均下载成功，用时 123 秒。从 v7 起，ScienceDirect 样本改为手动下载。
 
 | 出版社 | 走的路线 | 页数 | 大小 |
 |--------|---------|------|------|
@@ -658,7 +726,7 @@ batch_download.py
 | MDPI | 落地页 | 15 | 14.0 MB |
 | Frontiers | 落地页 | 11 | 6.91 MB |
 | Taylor & Francis | 落地页 | 4 | 0.40 MB |
-| APS | 落地页 | 17 | 0.99 MB |
+| Springer Link（The European Physical Journal C） | 落地页 | 17 | 0.99 MB |
 | OUP | 落地页 | 2 | 1.29 MB |
 | ACS | 落地页 / PDF直链 | 12 | 9.18 MB |
 | Wiley | 落地页 / PDF直链 | 11 | 5.77 MB |
@@ -679,7 +747,8 @@ filename	url	doi	title	journal	year
 ```
 
 `title` 字段会被用于下载后的**标题关键词校验**（防下错文章），建议填英文原标题。
-`url` 可以留空（只给 DOI 也能跑，Elsevier 会自动解析 PII）。
+`url` 可以留空（只给 DOI 也能跑）。
+**注意**：`url` 为空且 DOI 为 `10.1016/` 时会被判为 ScienceDirect，直接转入手动清单。
 **列名大小写不敏感，且兼容 UTF-8 BOM**（Excel/WPS 导出的 TSV 天然带 BOM）。
 
 ---
@@ -748,21 +817,34 @@ head -c 8 paper.pdf   # 正常：%PDF-1.4   异常：<!DOCTYP
 ### Cloudflare "请稍候…" 卡住不消失
 
 - ACS/Science/RSC/Wiley：WebVPN 下 CF 应 5-10 秒自解。如果超过 60 秒，检查 WebVPN 是否登录。
-- Elsevier：首次可能 30-60 秒。**不需要你手动点复选框** —— skill 会自动改走 libproxy 智能网关路线（见「坑 8」），日志会打印
-  `[落地页] 撞 Cloudflare 机器人验证 → 自动改走后续路线`，随后自动取回 PDF。
-  只有当 libproxy 路线也失败时，才需要你在 Edge 里看是不是要登录/扫码，或出版商对该出口 IP 临时限流。
+- **v7 行为**：非 ScienceDirect 出版社遇到验证页 → 把标签页切到前台并等你手动点击
+  （首次 `XMU_MANUAL_VERIFY_TIMEOUT=180s`，后续 `XMU_MANUAL_VERIFY_RETRY_TIMEOUT=60s`）。
+  - 点过 → 自动继续取 PDF。
+  - **没点 → 换下一条路线再试，但该篇累计不超过 3 次加载/导航**（`--max-nav`），
+    到顶立即停止，状态记为 `manual` 并写入 `<out>/.xmu_manual_pending.json`；
+    **下次重跑默认跳过**，确认可以再试时加 `--retry-manual`。
+- **ScienceDirect 不会走到这里** —— v7 起它根本不自动下载（拆进手动清单）。
 - 如果所有出版社都卡 CF：WebVPN session 可能过期，重新登录。
 
-### Elsevier 返回 CF 机器人验证
+### ScienceDirect 相关（v7：手动下载）
 
-直连 `sciencedirect.com` 会撞上 Cloudflare Turnstile 交互挑战（页面显示「Are you a robot?」）。
-**这不是付费墙，也不是无法自动化** —— 改走厦大 libproxy 智能网关即可自动放行，
-详见「坑 8」。**这一步由 skill 自动完成，不需要用户手动点复选框。**
+ScienceDirect 会监测自动化下载程序并可能向机构发出警告，因此：
 
-只有当整条降级链（直连落地页 → libproxy 落地页 → PDF 直链 → libproxy 直链）全部失败时，
-才需要用户介入。那时的典型原因是：厦大统一身份认证未登录（`libproxy.xmu.edu.cn` 首页有「登录」入口）、
-或出版商对该出口 IP 临时限流（等几分钟或换网络）。此时日志会明确指出
-`（落地页 撞了 Cloudflare 机器人验证；libproxy 智能网关路线也已尝试）`。
+- 脚本**不会**请求 `sciencedirect.com` / `sciencedirectassets.com`；
+- 清单里属于 SD 的条目会写进 `<out>/sciencedirect_manual.tsv` 并逐条打印，请手动下载；
+- 若 DOI 或 PDF 链接重定向到 ScienceDirect，CDP 在请求发出前拦截，再将条目转入手动清单。
+- `preflight.py` 也不再探测 SD（`--check-libproxy` 只看网关登录态）。
+
+非限流类的整条降级链失败（直连落地页 → libproxy 落地页 → PDF 直链 → libproxy 直链）仍归为普通失败，
+典型原因是：厦大统一身份认证未登录（`libproxy.xmu.edu.cn` 首页有「登录」入口）、
+或该文章不在机构订阅范围内。
+
+### 限速相关
+
+- 默认 ≤50 篇/小时：篇间隔 ≥72 s + 滚动 1 小时窗口硬上限，到上限会打印
+  `⏳ 限速等待 Ns（滚动 1 小时内已发起 x/50 篇）` 并原地等待。
+- 已有且校验通过的文献、清单阶段分流的 ScienceDirect 条目以及默认跳过的待人工条目不占额度。运行中才发现的 ScienceDirect 条目计入已启动篇数。
+- `--rate-per-hour` 和 `XMU_RATE_PER_HOUR` 只接受 1–50。
 
 ### Python 类型注解兼容性
 
@@ -787,9 +869,9 @@ v2 已通过「统一页面内 fetch + 每线程独立 Session + 每线程独立
 ```
 ACS:       https://pubs.acs.org/doi/pdf/{DOI}
 Wiley:     https://onlinelibrary.wiley.com/doi/pdfdirect/{DOI}
-Elsevier:  https://www.sciencedirect.com/science/article/pii/{PII}/pdfft   ← 必须经 libproxy 入口，见「坑 8」
 RSC:       https://pubs.rsc.org/en/content/articlepdf/{YEAR}/{JOURNAL}/{CODE}
 Science:   https://www.science.org/doi/pdf/{DOI}
+SD:        ⛔ v7 起不自动下载 → 写入 <out>/sciencedirect_manual.tsv 交用户手动处理
 ```
 
 ### 2026-10-21 实测验证（5 篇 Ru/Co₃O₄ 核心文献）
@@ -857,23 +939,24 @@ Science:   https://www.science.org/doi/pdf/{DOI}
 xmu-literature-downloader/
 ├── SKILL.md                         ← 本文件
 ├── README.md                        ← 快速使用教程
+├── INSTALL.md                       ← 安装与升级
 ├── requirements.txt                 ← Python 依赖
 ├── manual_download.tsv              ← 默认清单（filename/url/doi/title/journal/year）
 ├── scripts/
 │   ├── preflight.py                 ← ★ 前置自检（代理/端口/登录/授权 四项）
-│   ├── cdp_proxy.mjs                ← CDP 代理 v2（连接池复用 + 端口自动探测）
+│   ├── cdp_proxy.mjs                ← CDP 代理（请求拦截 + 连接池）
 │   ├── cdp_open_url.mjs             ← 辅助：打开 URL
-│   ├── browser_pdf_downloader.mjs   ← 辅助：下载 PDF（旧方案，可弃用）
+│   ├── browser_pdf_downloader.mjs   ← 辅助：下载已知链接的 PDF
 │   ├── extract_pdf_text.py          ← 辅助：提取 PDF 文本验证
 │   └── start_cdp.sh                 ← 一键启动 Edge + 代理（自动探测 + 复用已有代理）
-├── batch_download.py                ← ★ 核心：批量下载脚本（v2）
-├── preprocess_elsevier.py           ← 预处理：Elsevier PII 映射
+├── batch_download.py                ← ★ 核心：批量下载脚本（v7：SD 分流 + 3 次访问上限 + 限速）
+├── preprocess_elsevier.py           ← 从现有文章链接离线提取 PII
 ├── package.json                     ← Node 依赖（仅 ws 一个）
 ├── examples/
 │   ├── manifest-template.tsv
 │   ├── cas-retry-template.tsv
 │   ├── publisher-verification-template.tsv
-│   └── multipublisher_benchmark.tsv  ← 13 家出版社回归基线（复现测试用）
+│   └── multipublisher_benchmark.tsv  ← v4 的 13 篇历史测试样本
 └── agents/openai.yaml
 ```
 
@@ -889,7 +972,9 @@ xmu-literature-downloader/
 3. 启动 Edge（带 `--remote-debugging-port=9223`）+ 代理
 4. **提醒用户手动登录 WebVPN** —— 这一步无法自动化
 5. 跑 `preflight.py --probe` 确认就绪
-6. 运行 `batch_download.py --tsv your.tsv --out ./pdfs`
+6. **先向用户说明 ScienceDirect 风险并拆分清单**（脚本会自动分流并写 `sciencedirect_manual.tsv`，
+   但必须由 agent 把清单转达给用户）
+7. 运行 `batch_download.py --tsv your.tsv --out ./pdfs`（默认已限速 50 篇/小时）
 
 如果出版社不在支持列表中，遵循以下调试流程：
 1. 在浏览器中手动打开 PDF URL，观察行为（内联显示？跳转？直接下载？）
